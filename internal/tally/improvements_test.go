@@ -383,3 +383,67 @@ func TestGetLedgerDetailReportPagingAndVoucherSummary(t *testing.T) {
 		t.Errorf("unexpected PartyOverview: %+v", overview)
 	}
 }
+
+func TestFilterVouchers_EnforcesTypeAndDateBoundsAndSalesAnalytics(t *testing.T) {
+	mockXML := `<ENVELOPE><BODY><DATA><COLLECTION>
+		<LEDGER NAME="Acme Corp"><PARENT>Sundry Debtors</PARENT></LEDGER>
+		<LEDGER NAME="Sales Account"><PARENT>Sales Accounts</PARENT></LEDGER>
+		<VOUCHER VOUCHERNUMBER="1" DATE="20260331" VOUCHERTYPENAME="Sales" PARTYLEDGERNAME="Acme Corp" AMOUNT="-900.00"></VOUCHER>
+		<VOUCHER VOUCHERNUMBER="1" DATE="20261110" VOUCHERTYPENAME="Purchase" PARTYLEDGERNAME="Acme Corp" AMOUNT="700.00"></VOUCHER>
+		<VOUCHER VOUCHERNUMBER="S-10" DATE="20261115" VOUCHERTYPENAME="Sales" PARTYLEDGERNAME="Acme Corp" AMOUNT="-1500.00">
+			<ALLINVENTORYENTRIES.LIST><STOCKITEMNAME>Widget Pro</STOCKITEMNAME><BILLEDQTY>3 Nos</BILLEDQTY><AMOUNT>1500.00</AMOUNT></ALLINVENTORYENTRIES.LIST>
+		</VOUCHER>
+		<VOUCHER VOUCHERNUMBER="R-10" DATE="20261116" VOUCHERTYPENAME="Receipt" PARTYLEDGERNAME="Acme Corp" AMOUNT="-500.00"></VOUCHER>
+		<VOUCHER VOUCHERNUMBER="S-11" DATE="20261205" VOUCHERTYPENAME="Sales" PARTYLEDGERNAME="Acme Corp" AMOUNT="-2000.00"></VOUCHER>
+	</COLLECTION></DATA></BODY></ENVELOPE>`
+
+	client := tally.NewClient(config.TallyConfig{URL: "http://mock-tally:9000", DisableThrottle: true})
+	client.SetTransport(roundTripFunc(func(req *http.Request) *http.Response {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(mockXML)),
+			Header:     make(http.Header),
+		}
+	}))
+	ctx := context.Background()
+
+	// 1. FilterVouchers enforces VoucherType (via alias) and FromDate..ToDate in memory
+	filtered, err := client.FilterVouchers(ctx, tally.VoucherFilterOptions{
+		VoucherType: "sales invoice",
+		FromDate:    "2026-11-01",
+		ToDate:      "2026-11-30",
+	})
+	if err != nil {
+		t.Fatalf("FilterVouchers failed: %v", err)
+	}
+	if len(filtered) != 1 || filtered[0].VoucherNumber != "S-10" {
+		t.Fatalf("expected only in-range Sales voucher S-10, got %+v", filtered)
+	}
+
+	// 2. GetSalesAnalyticsForCompany excludes Receipt and out-of-range Sales vouchers
+	analytics, err := client.GetSalesAnalyticsForCompany(ctx, "", "Sales", "20261101", "20261130", 10)
+	if err != nil {
+		t.Fatalf("GetSalesAnalyticsForCompany failed: %v", err)
+	}
+	if analytics.TotalVouchers != 1 || analytics.TotalAmount != 1500 {
+		t.Fatalf("expected 1 Sales voucher totaling 1500, got count=%d amount=%.2f", analytics.TotalVouchers, analytics.TotalAmount)
+	}
+
+	// 3. Duplicate check for Sales voucher #1 on 20261110 must NOT be blocked by Purchase #1 (20261110) or Sales #1 (20260331)
+	prev, err := client.CreateVoucherWithOptions(ctx, tally.CreateVoucherOptions{
+		VoucherType:   "Sales",
+		Date:          "20261110",
+		VoucherNumber: "1",
+		Preview:       true,
+		Entries: []tally.VoucherEntryInput{
+			{LedgerName: "Acme Corp", Amount: 1000, IsDebit: true},
+			{LedgerName: "Sales Account", Amount: 1000, IsDebit: false},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateVoucherWithOptions preview failed: %v", err)
+	}
+	if prev.DuplicateWarning != "" {
+		t.Errorf("expected no duplicate_warning for Sales #1 on 20261110, got %q", prev.DuplicateWarning)
+	}
+}

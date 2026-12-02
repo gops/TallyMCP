@@ -40,6 +40,15 @@ tally:
   # Automatically start Tally if not running when an MCP request arrives or when server starts
   auto_start: false
 
+  # Period lock: reject any voucher create/update/alter/cancel/delete on or before this date (YYYY-MM-DD or YYYYMMDD)
+  locked_before_date: ""
+
+  # Optional path to append-only JSONL audit log file for all mutating operations
+  audit_log_file: ""
+
+  # Enforce accounting rules (e.g. Contra Cash/Bank only) as hard errors instead of preview warnings
+  strict_accounting_rules: false
+
 auth:
   # Enable authentication to prevent unauthorized devices on your LAN from accessing Tally
   enabled: false

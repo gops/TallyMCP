@@ -525,8 +525,25 @@ func (s *Server) registerTools() {
 				mcp.WithBoolean("preview", mcp.Description("Dry-run validate, check duplicates & resolve ledgers without posting (default true; pass false to post)")),
 				mcp.WithBoolean("dry_run", mcp.Description("Alias for preview (overrides preview when provided)")),
 				mcp.WithBoolean("allow_duplicate", mcp.Description("Allow posting even if a matching voucher_number or reference+party+date already exists (default false)")),
+				mcp.WithString("idempotency_key", mcp.Description("Optional unique key to prevent accidental duplicate posting on retries")),
 			),
 			s.handlers.HandleCreateVoucher,
+		)
+
+		// 15b-batch. tally_create_vouchers_batch
+		s.mcpServer.AddTool(
+			mcp.NewTool("tally_create_vouchers_batch",
+				mcp.WithDescription("Validate and preview (default) or batch-import up to 250 vouchers in chunked Tally XML envelopes. Ideal for bank statements or monthly entries."),
+				mcp.WithReadOnlyHintAnnotation(false),
+				mcp.WithDestructiveHintAnnotation(false),
+				mcp.WithIdempotentHintAnnotation(false),
+				mcp.WithString("company", mcp.Description("Target company")),
+				mcp.WithArray("vouchers", mcp.Required(), mcp.Description("Array of voucher objects ({voucher_type, date, party_ledger, voucher_number, reference, narration, entries, inventory_entries, idempotency_key})")),
+				mcp.WithBoolean("preview", mcp.Description("Dry-run validate all vouchers without posting (default true; pass false to import)")),
+				mcp.WithBoolean("dry_run", mcp.Description("Alias for preview")),
+				mcp.WithBoolean("allow_duplicate", mcp.Description("Allow posting even if matching voucher_number or reference+party+date exists (default false)")),
+			),
+			s.handlers.HandleCreateVouchersBatch,
 		)
 
 		// 15c. tally_update_voucher
@@ -675,6 +692,31 @@ func (s *Server) registerTools() {
 			mcp.WithNumber("top_n", mcp.Description("Top parties and items count (default 10, max 50)")),
 		),
 		s.handlers.HandleGetSalesAnalytics,
+	)
+
+	// 19. tally_month_end_check
+	s.mcpServer.AddTool(
+		mcp.NewTool("tally_month_end_check",
+			mcp.WithDescription("1-call accounting close health check: flags non-zero Suspense ledgers, negative Cash/Bank, negative Stock, unreconciled Bank entries, and Opening Balance differences."),
+			mcp.WithReadOnlyHintAnnotation(true),
+			mcp.WithIdempotentHintAnnotation(true),
+			mcp.WithString("company", mcp.Description("Target company")),
+			mcp.WithString("as_on_date", mcp.Description("As-on date (YYYYMMDD, YYYY-MM-DD, or 'today', default today)")),
+		),
+		s.handlers.HandleGetMonthEndCheck,
+	)
+
+	// 20. tally_get_audit_logs
+	s.mcpServer.AddTool(
+		mcp.NewTool("tally_get_audit_logs",
+			mcp.WithDescription("Inspect recent structured audit log entries recorded for mutating Tally operations and dry-run previews."),
+			mcp.WithReadOnlyHintAnnotation(true),
+			mcp.WithIdempotentHintAnnotation(true),
+			mcp.WithNumber("limit", mcp.Description("Max entries to return (default 50, max 200)")),
+			mcp.WithString("operation", mcp.Description("Optional filter by operation (e.g. create_voucher, update_voucher, delete_voucher, merge_ledgers)")),
+			mcp.WithString("status", mcp.Description("Optional filter by status: preview, applied, rejected")),
+		),
+		s.handlers.HandleGetAuditLogs,
 	)
 
 	if s.cfg.Updater.ExposeMCPTools {

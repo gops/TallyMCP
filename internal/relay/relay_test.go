@@ -162,3 +162,47 @@ func TestWSConnFrameRoundTrip(t *testing.T) {
 		t.Errorf("unexpected message: %s", string(msg))
 	}
 }
+
+func TestCredentialsDPAPIEnvelopeHandling(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		tmpDir := t.TempDir()
+		credsPath := filepath.Join(tmpDir, "1erp-credentials.json")
+		want := &Credentials{
+			AccessToken:  "tok-dpapi-secret",
+			RefreshToken: "ref-dpapi-secret",
+			DeviceID:     "dev-win-1",
+			ServerURL:    "https://1erp.work",
+		}
+		if err := SaveCredentials(credsPath, want); err != nil {
+			t.Fatalf("SaveCredentials failed: %v", err)
+		}
+		raw, err := os.ReadFile(credsPath)
+		if err != nil {
+			t.Fatalf("ReadFile failed: %v", err)
+		}
+		if strings.Contains(string(raw), "tok-dpapi-secret") {
+			t.Fatalf("expected credentials on disk to be DPAPI-encrypted, not plaintext")
+		}
+		if !strings.Contains(string(raw), `"format": "dpapi-v1"`) {
+			t.Fatalf("expected dpapi-v1 envelope on disk, got: %s", string(raw))
+		}
+		got, err := LoadCredentials(credsPath)
+		if err != nil {
+			t.Fatalf("LoadCredentials failed: %v", err)
+		}
+		if got.AccessToken != want.AccessToken || got.RefreshToken != want.RefreshToken {
+			t.Errorf("decrypted credentials mismatch: got %+v, want %+v", got, want)
+		}
+		return
+	}
+
+	// On non-Windows, a dpapi-v1 envelope should fail cleanly with a descriptive error.
+	tmpDir := t.TempDir()
+	credsPath := filepath.Join(tmpDir, "1erp-credentials.json")
+	if err := os.WriteFile(credsPath, []byte(`{"format":"dpapi-v1","data":"AAAA"}`), 0600); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+	if _, err := LoadCredentials(credsPath); err == nil || !strings.Contains(err.Error(), "Windows DPAPI") {
+		t.Errorf("expected Windows DPAPI error on non-Windows, got: %v", err)
+	}
+}

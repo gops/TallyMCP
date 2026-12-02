@@ -55,11 +55,12 @@ func voucherDetailToSnapshot(v *VoucherDetail) *VoucherSnapshot {
 			})
 		}
 		entries = append(entries, VoucherEntryInput{
-			LedgerName:      leg.LedgerName,
-			Amount:          round2(leg.Amount),
-			IsDebit:         isDebit,
-			BillAllocations: bills,
-			BankAllocations: leg.BankAllocations,
+			LedgerName:          leg.LedgerName,
+			Amount:              round2(leg.Amount),
+			IsDebit:             isDebit,
+			BillAllocations:     bills,
+			BankAllocations:     leg.BankAllocations,
+			CategoryAllocations: leg.CategoryAllocations,
 		})
 	}
 	return &VoucherSnapshot{
@@ -366,20 +367,22 @@ func (c *Client) CreateLedgerWithOptions(ctx context.Context, opts LedgerWriteOp
 		return nil, fmt.Errorf("ledger 'parent' group is required")
 	}
 
-	if existing, err := c.ListLedgersForCompany(ctx, opts.Company, ""); err == nil {
-		for _, l := range existing {
-			if strings.EqualFold(strings.TrimSpace(l.Name), opts.Name) {
-				errMsg := fmt.Sprintf("ledger %q already exists under %q", l.Name, l.Parent)
-				c.emitAudit(AuditEntry{
-					Company:         opts.Company,
-					Operation:       "create_ledger",
-					DryRun:          dryRun,
-					Status:          "rejected",
-					AffectedLedgers: []string{opts.Name},
-					Error:           errMsg,
-				})
-				return nil, fmt.Errorf("%s", errMsg)
-			}
+	existing, err := c.ListLedgersForCompany(ctx, opts.Company, "")
+	if err != nil {
+		return nil, fmt.Errorf("checking existing ledgers: %w", err)
+	}
+	for _, l := range existing {
+		if strings.EqualFold(strings.TrimSpace(l.Name), opts.Name) {
+			errMsg := fmt.Sprintf("ledger %q already exists under %q", l.Name, l.Parent)
+			c.emitAudit(AuditEntry{
+				Company:         opts.Company,
+				Operation:       "create_ledger",
+				DryRun:          dryRun,
+				Status:          "rejected",
+				AffectedLedgers: []string{opts.Name},
+				Error:           errMsg,
+			})
+			return nil, fmt.Errorf("%s", errMsg)
 		}
 	}
 
@@ -671,7 +674,7 @@ func (c *Client) getCompanyBookSpan(ctx context.Context, company string) (string
 		} else if sf := CleanDate(chosen.StartingFrom); sf != "" {
 			booksFrom = sf
 		}
-		if ea := CleanDate(chosen.EndingAt); ea != "" {
+		if ea := CleanDate(chosen.EndingAt); ea != "" && ea > booksTo {
 			booksTo = ea
 		}
 	}
@@ -791,6 +794,41 @@ func (c *Client) DeleteLedgerForCompany(ctx context.Context, company, name strin
 	return res, nil
 }
 
+func preserveInventoryEntries(invs []VoucherInventoryEntry) []InventoryEntryInput {
+	if len(invs) == 0 {
+		return nil
+	}
+	out := make([]InventoryEntryInput, 0, len(invs))
+	for _, inv := range invs {
+		isDebit := inv.Amount < 0
+		deemedPos := "No"
+		if isDebit {
+			deemedPos = "Yes"
+		}
+		var godown, batch string
+		var batches []BatchAllocation
+		if len(inv.BatchAllocations) > 0 {
+			godown = inv.BatchAllocations[0].GodownName
+			batch = inv.BatchAllocations[0].BatchName
+			batches = make([]BatchAllocation, len(inv.BatchAllocations))
+			copy(batches, inv.BatchAllocations)
+		}
+		out = append(out, InventoryEntryInput{
+			StockItemName:    inv.StockItemName,
+			Rate:             inv.Rate,
+			BilledQty:        inv.BilledQty,
+			ActualQty:        inv.ActualQty,
+			Amount:           round2(inv.Amount),
+			IsDebit:          isDebit,
+			IsDeemedPositive: deemedPos,
+			GodownName:       godown,
+			BatchName:        batch,
+			BatchAllocations: batches,
+		})
+	}
+	return out
+}
+
 // MergeLedgersForCompany safely merges source_ledger into target_ledger, migrating all vouchers and opening balances,
 // verifying balances, and deleting source_ledger only after post-merge verification succeeds.
 func (c *Client) MergeLedgersForCompany(ctx context.Context, company, sourceInput, targetInput string, requireSameGSTIN, dryRun bool) (*MergeLedgersResult, error) {
@@ -893,8 +931,9 @@ func (c *Client) MergeLedgersForCompany(ctx context.Context, company, sourceInpu
 		return res, nil
 	}
 
-	// Step 5a: Alter each affected voucher from source_ledger -> target_ledger
-	alteredCount := 0
+	// Step 5a: Alter each affected voucher from source_ledger -> target_ledger (chunked in batches of 25)
+	const mergeAlterBatchSize = 25
+	alterSpecs := make([]VoucherActionSpec, 0, len(vouchers))
 	for _, v := range vouchers {
 		fullV, gErr := c.GetVoucherForCompany(ctx, company, v.MasterID, v.VoucherNumber, v.VoucherTypeName, v.Date)
 		if gErr != nil {
@@ -926,56 +965,89 @@ func (c *Client) MergeLedgersForCompany(ctx context.Context, company, sourceInpu
 				deemedPos = "Yes"
 			}
 			entries = append(entries, VoucherEntryInput{
-				LedgerName:       lName,
-				Amount:           round2(leg.Amount),
-				IsDebit:          isDebit,
-				IsDeemedPositive: deemedPos,
-				BillAllocations:  bills,
-				BankAllocations:  leg.BankAllocations,
+				LedgerName:          lName,
+				Amount:              round2(leg.Amount),
+				IsDebit:             isDebit,
+				IsDeemedPositive:    deemedPos,
+				BillAllocations:     bills,
+				BankAllocations:     leg.BankAllocations,
+				CategoryAllocations: leg.CategoryAllocations,
 			})
 		}
 
-		var invEntries []InventoryEntryInput
-		for _, inv := range fullV.InventoryEntries {
-			isDebit := inv.Amount < 0
-			deemedPos := "No"
-			if isDebit {
-				deemedPos = "Yes"
-			}
-			var godown, batch string
-			if len(inv.BatchAllocations) > 0 {
-				godown = inv.BatchAllocations[0].GodownName
-				batch = inv.BatchAllocations[0].BatchName
-			}
-			invEntries = append(invEntries, InventoryEntryInput{
-				StockItemName:    inv.StockItemName,
-				Rate:             inv.Rate,
-				BilledQty:        inv.BilledQty,
-				ActualQty:        inv.ActualQty,
-				Amount:           round2(inv.Amount),
-				IsDebit:          isDebit,
-				IsDeemedPositive: deemedPos,
-				GodownName:       godown,
-				BatchName:        batch,
-			})
-		}
+		alterSpecs = append(alterSpecs, VoucherActionSpec{
+			Action:           "Alter",
+			MasterID:         fullV.MasterID,
+			VoucherType:      fullV.VoucherTypeName,
+			Date:             CleanDate(fullV.Date),
+			VoucherNumber:    fullV.VoucherNumber,
+			Reference:        fullV.Reference,
+			PartyLedger:      newParty,
+			Narration:        fullV.Narration,
+			Entries:          entries,
+			InventoryEntries: preserveInventoryEntries(fullV.InventoryEntries),
+		})
+	}
 
-		alterXML, err := BuildAlterVoucherXML(
-			company, "Alter", fullV.MasterID, fullV.VoucherTypeName,
-			CleanDate(fullV.Date), fullV.VoucherNumber, fullV.Reference,
-			newParty, fullV.Narration, false, entries, invEntries,
-		)
-		if err != nil {
-			return nil, fmt.Errorf("building alter XML for voucher %q: %w", fullV.MasterID, err)
+	alteredCount := 0
+	emitMergePartial := func(step string, stepErr error) error {
+		c.InvalidateCache("vouchers:")
+		c.InvalidateCache("ledgers:")
+		c.emitAudit(AuditEntry{
+			Company:           company,
+			Operation:         "merge_ledgers",
+			DryRun:            false,
+			Status:            "partial",
+			AffectedMasterIDs: masterIDs,
+			AffectedLedgers:   []string{src.Name, tgt.Name},
+			Before:            beforeState,
+			After: map[string]any{
+				"failed_step":      step,
+				"altered_vouchers": alteredCount,
+				"total_vouchers":   len(vouchers),
+			},
+			Error: stepErr.Error(),
+		})
+		return stepErr
+	}
+
+	for start := 0; start < len(alterSpecs); start += mergeAlterBatchSize {
+		end := min(start+mergeAlterBatchSize, len(alterSpecs))
+		chunk := alterSpecs[start:end]
+		var alterXML string
+		var bErr error
+		if len(chunk) == 1 {
+			s := chunk[0]
+			alterXML, bErr = BuildAlterVoucherXML(
+				company, s.Action, s.MasterID, s.VoucherType,
+				s.Date, s.VoucherNumber, s.Reference,
+				s.PartyLedger, s.Narration, false, s.Entries, s.InventoryEntries,
+			)
+		} else {
+			alterXML, bErr = BuildBatchVouchersXML(company, chunk)
+		}
+		if bErr != nil {
+			err := fmt.Errorf("building alter XML chunk [%d:%d]: %w", start, end, bErr)
+			if alteredCount > 0 {
+				return nil, emitMergePartial("alter_vouchers", err)
+			}
+			return nil, err
 		}
 		rawResp, err := c.ExecuteRawXML(ctx, alterXML)
 		if err != nil {
-			return nil, fmt.Errorf("altering voucher %q during merge: %w", fullV.MasterID, err)
-		}
-		if err := checkTallyImportResponse(rawResp, "merge voucher alter"); err != nil {
+			err := fmt.Errorf("altering voucher chunk [%d:%d] during merge (already altered %d/%d): %w", start, end, alteredCount, len(alterSpecs), err)
+			if alteredCount > 0 {
+				return nil, emitMergePartial("alter_vouchers", err)
+			}
 			return nil, err
 		}
-		alteredCount++
+		if err := checkTallyImportResponse(rawResp, "merge voucher alter"); err != nil {
+			if alteredCount > 0 {
+				return nil, emitMergePartial("alter_vouchers", fmt.Errorf("already altered %d/%d vouchers: %w", alteredCount, len(alterSpecs), err))
+			}
+			return nil, err
+		}
+		alteredCount += len(chunk)
 	}
 	res.AlteredVouchers = alteredCount
 
@@ -994,13 +1066,24 @@ func (c *Client) MergeLedgersForCompany(ctx context.Context, company, sourceInpu
 			ReplaceOpeningBills: len(combinedBills) > 0,
 		})
 		if err != nil {
-			return nil, fmt.Errorf("building opening balance transfer XML for %q: %w", tgt.Name, err)
+			err := fmt.Errorf("building opening balance transfer XML for %q: %w", tgt.Name, err)
+			if alteredCount > 0 {
+				return nil, emitMergePartial("transfer_target_opening", err)
+			}
+			return nil, err
 		}
 		rawTgt, err := c.ExecuteRawXML(ctx, tgtXML)
 		if err != nil {
-			return nil, fmt.Errorf("updating target opening balance on %q: %w", tgt.Name, err)
+			err := fmt.Errorf("updating target opening balance on %q: %w", tgt.Name, err)
+			if alteredCount > 0 {
+				return nil, emitMergePartial("transfer_target_opening", err)
+			}
+			return nil, err
 		}
 		if err := checkTallyImportResponse(rawTgt, "transfer opening balance"); err != nil {
+			if alteredCount > 0 {
+				return nil, emitMergePartial("transfer_target_opening", err)
+			}
 			return nil, err
 		}
 
@@ -1013,14 +1096,14 @@ func (c *Client) MergeLedgersForCompany(ctx context.Context, company, sourceInpu
 			ReplaceOpeningBills: len(src.OpeningBillAllocations) > 0,
 		})
 		if err != nil {
-			return nil, fmt.Errorf("building opening balance clear XML for %q: %w", src.Name, err)
+			return nil, emitMergePartial("clear_source_opening", fmt.Errorf("building opening balance clear XML for %q (target opening already updated): %w", src.Name, err))
 		}
 		rawSrc, err := c.ExecuteRawXML(ctx, srcClearXML)
 		if err != nil {
-			return nil, fmt.Errorf("clearing source opening balance on %q: %w", src.Name, err)
+			return nil, emitMergePartial("clear_source_opening", fmt.Errorf("clearing source opening balance on %q (target opening already updated): %w", src.Name, err))
 		}
 		if err := checkTallyImportResponse(rawSrc, "clear source opening balance"); err != nil {
-			return nil, err
+			return nil, emitMergePartial("clear_source_opening", fmt.Errorf("target opening already updated; %w", err))
 		}
 	}
 
@@ -1087,6 +1170,134 @@ func (c *Client) MergeLedgersForCompany(ctx context.Context, company, sourceInpu
 	return res, nil
 }
 
+func ledgerRecordsToInputs(records []VoucherLedgerEntry) []VoucherEntryInput {
+	out := make([]VoucherEntryInput, 0, len(records))
+	for _, leg := range records {
+		var bills []BillAllocationInput
+		for _, b := range leg.BillAllocations {
+			bills = append(bills, BillAllocationInput{
+				Name:     b.Name,
+				BillType: b.BillType,
+				Amount:   b.Amount,
+			})
+		}
+		out = append(out, VoucherEntryInput{
+			LedgerName:          leg.LedgerName,
+			Amount:              leg.Amount,
+			IsDebit:             leg.Amount < 0,
+			BillAllocations:     bills,
+			BankAllocations:     leg.BankAllocations,
+			CategoryAllocations: leg.CategoryAllocations,
+		})
+	}
+	return out
+}
+
+func (c *Client) resolveAndValidateAlterEntries(ctx context.Context, company, voucherType string, entriesInput []VoucherEntryInput) ([]VoucherEntryInput, float64, float64, []string, error) {
+	if len(entriesInput) < 2 {
+		return nil, 0, 0, nil, fmt.Errorf("voucher must have at least 2 ledger entries")
+	}
+
+	resolvedEntries := make([]VoucherEntryInput, 0, len(entriesInput))
+	var totalDebit, totalCredit float64
+	for i, e := range entriesInput {
+		resolvedName, correctedFrom, rErr := c.ResolveLedgerName(ctx, company, e.LedgerName)
+		if rErr != nil {
+			return nil, 0, 0, nil, fmt.Errorf("entry[%d]: %w", i, rErr)
+		}
+		if !isFiniteNonZero(e.Amount) {
+			return nil, 0, 0, nil, fmt.Errorf("entry[%d] (%s) amount must be a finite non-zero number", i, resolvedName)
+		}
+		absAmt := math.Abs(e.Amount)
+		isDebit := e.IsDebit || e.Amount < 0
+		signedAmt := absAmt
+		deemedPos := "No"
+		if isDebit {
+			signedAmt = -absAmt
+			deemedPos = "Yes"
+			totalDebit += absAmt
+		} else {
+			totalCredit += absAmt
+		}
+
+		var resolvedBills []BillAllocationInput
+		var billSum float64
+		for bi, b := range e.BillAllocations {
+			bName := strings.TrimSpace(b.Name)
+			if bName == "" {
+				bName = strings.TrimSpace(b.BillName)
+			}
+			if bName == "" {
+				return nil, 0, 0, nil, fmt.Errorf("entry[%d].bill_allocations[%d] name/bill_name cannot be empty", i, bi)
+			}
+			bType := strings.TrimSpace(b.BillType)
+			if bType == "" {
+				bType = "Agst Ref"
+			}
+			bAmt := b.Amount
+			if math.IsNaN(bAmt) || math.IsInf(bAmt, 0) {
+				return nil, 0, 0, nil, fmt.Errorf("entry[%d].bill_allocations[%d] (%s) amount must be finite", i, bi, bName)
+			}
+			if bAmt == 0 {
+				bAmt = absAmt
+			}
+			billSum += math.Abs(bAmt)
+			bSigned := math.Abs(bAmt)
+			if isDebit {
+				bSigned = -bSigned
+			}
+			resolvedBills = append(resolvedBills, BillAllocationInput{
+				Name:     bName,
+				BillType: bType,
+				Amount:   round2(bSigned),
+			})
+		}
+		if len(resolvedBills) > 0 && round2(billSum) > round2(absAmt)+0.01 {
+			return nil, 0, 0, nil, fmt.Errorf("entry[%d] (%s): bill_allocations total (%.2f) exceeds entry amount (%.2f)", i, resolvedName, round2(billSum), round2(absAmt))
+		}
+
+		resolvedEntries = append(resolvedEntries, VoucherEntryInput{
+			LedgerName:          resolvedName,
+			ResolvedFrom:        correctedFrom,
+			Amount:              round2(signedAmt),
+			IsDebit:             isDebit,
+			IsDeemedPositive:    deemedPos,
+			BillAllocations:     resolvedBills,
+			BankAllocations:     e.BankAllocations,
+			CategoryAllocations: e.CategoryAllocations,
+		})
+	}
+
+	totalDebit = round2(totalDebit)
+	totalCredit = round2(totalCredit)
+	if !(math.Abs(totalDebit-totalCredit) <= 0.01) {
+		return nil, 0, 0, nil, fmt.Errorf("updated voucher is unbalanced: total_debit=%.2f != total_credit=%.2f", totalDebit, totalCredit)
+	}
+
+	accountingWarnings, accErr := c.validateVoucherAccountingRules(ctx, company, voucherType, resolvedEntries)
+	if accErr != nil {
+		return nil, 0, 0, nil, accErr
+	}
+
+	return resolvedEntries, totalDebit, totalCredit, accountingWarnings, nil
+}
+
+func (c *Client) resolveAlterPartyLedger(ctx context.Context, company, requestedParty, existingParty, voucherType string, resolvedEntries []VoucherEntryInput) (string, error) {
+	targetParty := strings.TrimSpace(requestedParty)
+	if targetParty != "" {
+		pName, _, pErr := c.ResolveLedgerName(ctx, company, targetParty)
+		if pErr != nil {
+			return "", fmt.Errorf("party_ledger: %w", pErr)
+		}
+		return pName, nil
+	}
+	targetParty = existingParty
+	if targetParty == "" && len(resolvedEntries) > 0 && !strings.EqualFold(voucherType, "Contra") && !strings.EqualFold(voucherType, "Journal") {
+		targetParty = resolvedEntries[0].LedgerName
+	}
+	return targetParty, nil
+}
+
 // UpdateVoucherForCompany applies targeted edits (date, voucher_number, reference, narration, entries, or reclassify_ledger)
 // to an existing voucher identified by master_id, validates debit==credit balance, and supports dry_run.
 func (c *Client) UpdateVoucherForCompany(ctx context.Context, opts UpdateVoucherOptions) (*UpdateVoucherResult, error) {
@@ -1097,9 +1308,16 @@ func (c *Client) UpdateVoucherForCompany(ctx context.Context, opts UpdateVoucher
 
 	before := voucherDetailToSnapshot(existing)
 
+	if err := c.checkPeriodLock(opts.Company, existing.Date, "update_voucher", opts.DryRun); err != nil {
+		return nil, err
+	}
+
 	targetDate := CleanDate(opts.NewDate)
 	if targetDate == "" {
 		targetDate = CleanDate(existing.Date)
+	}
+	if err := c.checkPeriodLock(opts.Company, targetDate, "update_voucher", opts.DryRun); err != nil {
+		return nil, err
 	}
 	targetNumber := strings.TrimSpace(opts.NewVoucherNumber)
 	if targetNumber == "" {
@@ -1119,23 +1337,7 @@ func (c *Client) UpdateVoucherForCompany(ctx context.Context, opts UpdateVoucher
 	if len(opts.Entries) > 0 {
 		entriesInput = opts.Entries
 	} else {
-		for _, leg := range existing.LedgerEntries {
-			var bills []BillAllocationInput
-			for _, b := range leg.BillAllocations {
-				bills = append(bills, BillAllocationInput{
-					Name:     b.Name,
-					BillType: b.BillType,
-					Amount:   b.Amount,
-				})
-			}
-			entriesInput = append(entriesInput, VoucherEntryInput{
-				LedgerName:      leg.LedgerName,
-				Amount:          leg.Amount,
-				IsDebit:         leg.Amount < 0,
-				BillAllocations: bills,
-				BankAllocations: leg.BankAllocations,
-			})
-		}
+		entriesInput = ledgerRecordsToInputs(existing.LedgerEntries)
 	}
 
 	var affectedLedgers []string
@@ -1174,114 +1376,17 @@ func (c *Client) UpdateVoucherForCompany(ctx context.Context, opts UpdateVoucher
 		affectedLedgers = append(affectedLedgers, fromName, toName)
 	}
 
-	if len(entriesInput) < 2 {
-		return nil, fmt.Errorf("voucher must have at least 2 ledger entries")
+	resolvedEntries, totalDebit, totalCredit, accountingWarnings, err := c.resolveAndValidateAlterEntries(ctx, opts.Company, existing.VoucherTypeName, entriesInput)
+	if err != nil {
+		return nil, err
 	}
 
-	resolvedEntries := make([]VoucherEntryInput, 0, len(entriesInput))
-	var totalDebit, totalCredit float64
-	for i, e := range entriesInput {
-		resolvedName, correctedFrom, rErr := c.ResolveLedgerName(ctx, opts.Company, e.LedgerName)
-		if rErr != nil {
-			return nil, fmt.Errorf("entry[%d]: %w", i, rErr)
-		}
-		if e.Amount == 0 {
-			return nil, fmt.Errorf("entry[%d] (%s) amount cannot be 0", i, resolvedName)
-		}
-		absAmt := math.Abs(e.Amount)
-		isDebit := e.IsDebit || e.Amount < 0
-		signedAmt := absAmt
-		deemedPos := "No"
-		if isDebit {
-			signedAmt = -absAmt
-			deemedPos = "Yes"
-			totalDebit += absAmt
-		} else {
-			totalCredit += absAmt
-		}
-
-		var resolvedBills []BillAllocationInput
-		for bi, b := range e.BillAllocations {
-			bName := strings.TrimSpace(b.Name)
-			if bName == "" {
-				bName = strings.TrimSpace(b.BillName)
-			}
-			if bName == "" {
-				return nil, fmt.Errorf("entry[%d].bill_allocations[%d] name/bill_name cannot be empty", i, bi)
-			}
-			bType := strings.TrimSpace(b.BillType)
-			if bType == "" {
-				bType = "Agst Ref"
-			}
-			bAmt := b.Amount
-			if bAmt == 0 {
-				bAmt = absAmt
-			}
-			bSigned := math.Abs(bAmt)
-			if isDebit {
-				bSigned = -bSigned
-			}
-			resolvedBills = append(resolvedBills, BillAllocationInput{
-				Name:     bName,
-				BillType: bType,
-				Amount:   round2(bSigned),
-			})
-		}
-
-		resolvedEntries = append(resolvedEntries, VoucherEntryInput{
-			LedgerName:       resolvedName,
-			ResolvedFrom:     correctedFrom,
-			Amount:           round2(signedAmt),
-			IsDebit:          isDebit,
-			IsDeemedPositive: deemedPos,
-			BillAllocations:  resolvedBills,
-			BankAllocations:  e.BankAllocations,
-		})
+	targetParty, err = c.resolveAlterPartyLedger(ctx, opts.Company, targetParty, existing.PartyLedgerName, existing.VoucherTypeName, resolvedEntries)
+	if err != nil {
+		return nil, err
 	}
 
-	totalDebit = round2(totalDebit)
-	totalCredit = round2(totalCredit)
-	if math.Abs(totalDebit-totalCredit) > 0.01 {
-		return nil, fmt.Errorf("updated voucher is unbalanced: total_debit=%.2f != total_credit=%.2f", totalDebit, totalCredit)
-	}
-
-	if targetParty != "" {
-		pName, _, pErr := c.ResolveLedgerName(ctx, opts.Company, targetParty)
-		if pErr != nil {
-			return nil, fmt.Errorf("party_ledger: %w", pErr)
-		}
-		targetParty = pName
-	} else {
-		targetParty = existing.PartyLedgerName
-		if targetParty == "" && !strings.EqualFold(existing.VoucherTypeName, "Contra") && !strings.EqualFold(existing.VoucherTypeName, "Journal") {
-			targetParty = resolvedEntries[0].LedgerName
-		}
-	}
-
-	var invEntries []InventoryEntryInput
-	for _, inv := range existing.InventoryEntries {
-		isDebit := inv.Amount < 0
-		deemedPos := "No"
-		if isDebit {
-			deemedPos = "Yes"
-		}
-		var godown, batch string
-		if len(inv.BatchAllocations) > 0 {
-			godown = inv.BatchAllocations[0].GodownName
-			batch = inv.BatchAllocations[0].BatchName
-		}
-		invEntries = append(invEntries, InventoryEntryInput{
-			StockItemName:    inv.StockItemName,
-			Rate:             inv.Rate,
-			BilledQty:        inv.BilledQty,
-			ActualQty:        inv.ActualQty,
-			Amount:           round2(inv.Amount),
-			IsDebit:          isDebit,
-			IsDeemedPositive: deemedPos,
-			GodownName:       godown,
-			BatchName:        batch,
-		})
-	}
+	invEntries := preserveInventoryEntries(existing.InventoryEntries)
 
 	xmlPayload, err := BuildAlterVoucherXML(
 		opts.Company, "Alter", existing.MasterID, existing.VoucherTypeName,
@@ -1309,12 +1414,13 @@ func (c *Client) UpdateVoucherForCompany(ctx context.Context, opts UpdateVoucher
 	}
 
 	res := &UpdateVoucherResult{
-		Status:   "preview",
-		DryRun:   opts.DryRun,
-		Company:  opts.Company,
-		MasterID: existing.MasterID,
-		Before:   before,
-		After:    after,
+		Status:             "preview",
+		DryRun:             opts.DryRun,
+		Company:            opts.Company,
+		MasterID:           existing.MasterID,
+		Before:             before,
+		After:              after,
+		AccountingWarnings: accountingWarnings,
 	}
 
 	if opts.DryRun {
@@ -1366,6 +1472,10 @@ func (c *Client) DeleteVoucherForCompany(ctx context.Context, company, masterID 
 	existing, err := c.GetVoucherForCompany(ctx, company, cleanID, "", "", "")
 	if err != nil {
 		return nil, fmt.Errorf("locating voucher to delete (master_id=%q): %w", cleanID, err)
+	}
+
+	if err := c.checkPeriodLock(company, existing.Date, "delete_voucher", dryRun); err != nil {
+		return nil, err
 	}
 
 	snapshot := voucherDetailToSnapshot(existing)

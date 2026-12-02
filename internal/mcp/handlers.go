@@ -1566,20 +1566,20 @@ func (h *ToolHandlers) HandleCreateVoucher(ctx context.Context, req mcp.CallTool
 
 	allowDuplicate := getBoolDefault(req, "allow_duplicate", false)
 
-	res, err := h.tallyClient.CreateVoucherForCompany(
-		ctx,
-		company,
-		vType,
-		req.GetString("date", ""),
-		req.GetString("voucher_number", ""),
-		req.GetString("reference", ""),
-		req.GetString("party_ledger", ""),
-		req.GetString("narration", ""),
-		entries,
-		inventoryEntries,
-		preview,
-		allowDuplicate,
-	)
+	res, err := h.tallyClient.CreateVoucherWithOptions(ctx, tally.CreateVoucherOptions{
+		Company:          company,
+		VoucherType:      vType,
+		Date:             req.GetString("date", ""),
+		VoucherNumber:    req.GetString("voucher_number", ""),
+		Reference:        req.GetString("reference", ""),
+		PartyLedger:      req.GetString("party_ledger", ""),
+		Narration:        req.GetString("narration", ""),
+		Entries:          entries,
+		InventoryEntries: inventoryEntries,
+		Preview:          preview,
+		AllowDuplicate:   allowDuplicate,
+		IdempotencyKey:   req.GetString("idempotency_key", ""),
+	})
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("Voucher %s failed: %v", map[bool]string{true: "preview", false: "creation"}[preview], err)), nil
 	}
@@ -2237,6 +2237,78 @@ func parseBalance(val any) float64 {
 	default:
 		return 0
 	}
+}
+
+// HandleCreateVouchersBatch validates and previews (default) or batch-imports multiple vouchers into Tally.
+func (h *ToolHandlers) HandleCreateVouchersBatch(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	preview := parseDryRun(req, true)
+	if !preview && h.isReadOnly(ctx) {
+		return mcp.NewToolResultError("Operation blocked: TallyMCP is running in read-only mode (batch voucher import with preview=false is disabled)."), nil
+	}
+
+	company, err := h.resolveCompany(ctx, req)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+
+	args := req.GetArguments()
+	rawVouchers, ok := args["vouchers"]
+	if !ok || rawVouchers == nil {
+		return mcp.NewToolResultError("Argument 'vouchers' is required (array of voucher objects)"), nil
+	}
+	items, err := decodeJSONArg[[]tally.CreateVoucherOptions](rawVouchers)
+	if err != nil {
+		return mcp.NewToolResultError(fmt.Sprintf("Invalid 'vouchers' format: %v", err)), nil
+	}
+
+	allowDuplicate := getBoolDefault(req, "allow_duplicate", false)
+	res, err := h.tallyClient.CreateVouchersBatchForCompany(ctx, company, items, preview, allowDuplicate)
+	if err != nil {
+		return mcp.NewToolResultError(fmt.Sprintf("Batch voucher %s failed: %v", map[bool]string{true: "preview", false: "import"}[preview], err)), nil
+	}
+
+	outStr, fmtErr := h.formatOutput(res, req.GetString("format", ""))
+	if fmtErr != nil {
+		return mcp.NewToolResultError(fmtErr.Error()), nil
+	}
+	return mcp.NewToolResultText(outStr), nil
+}
+
+// HandleGetMonthEndCheck runs a 1-call accounting close health check.
+func (h *ToolHandlers) HandleGetMonthEndCheck(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	company, err := h.resolveCompany(ctx, req)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+
+	res, err := h.tallyClient.GetMonthEndCheckForCompany(ctx, company, req.GetString("as_on_date", ""))
+	if err != nil {
+		return mcp.NewToolResultError(fmt.Sprintf("Failed to run month-end check: %v", err)), nil
+	}
+
+	outStr, fmtErr := h.formatOutput(res, req.GetString("format", ""))
+	if fmtErr != nil {
+		return mcp.NewToolResultError(fmtErr.Error()), nil
+	}
+	return mcp.NewToolResultText(outStr), nil
+}
+
+// HandleGetAuditLogs returns recent structured audit log entries recorded by this server.
+func (h *ToolHandlers) HandleGetAuditLogs(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	limit := int(req.GetFloat("limit", 50))
+	operation := req.GetString("operation", "")
+	status := req.GetString("status", "")
+
+	entries := h.tallyClient.QueryAuditLogs(limit, operation, status)
+	res := map[string]any{
+		"count":   len(entries),
+		"entries": entries,
+	}
+	outStr, fmtErr := h.formatOutput(res, req.GetString("format", ""))
+	if fmtErr != nil {
+		return mcp.NewToolResultError(fmtErr.Error()), nil
+	}
+	return mcp.NewToolResultText(outStr), nil
 }
 
 func findInMap(m map[string]any, targetKey string) (any, bool) {

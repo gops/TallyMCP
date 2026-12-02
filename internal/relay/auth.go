@@ -133,6 +133,10 @@ func SaveCredentials(path string, creds *Credentials) error {
 	if err != nil {
 		return fmt.Errorf("encoding credentials: %w", err)
 	}
+	protectedData, err := protectCredentialsData(data)
+	if err != nil {
+		return fmt.Errorf("protecting credentials: %w", err)
+	}
 
 	tmp, err := os.CreateTemp(dir, ".1erp-creds-*.tmp")
 	if err != nil {
@@ -145,7 +149,7 @@ func SaveCredentials(path string, creds *Credentials) error {
 		_ = tmp.Close()
 		return fmt.Errorf("setting credentials permissions: %w", err)
 	}
-	if _, err := tmp.Write(data); err != nil {
+	if _, err := tmp.Write(protectedData); err != nil {
 		_ = tmp.Close()
 		return fmt.Errorf("writing credentials: %w", err)
 	}
@@ -162,12 +166,16 @@ func SaveCredentials(path string, creds *Credentials) error {
 // LoadCredentials reads credentials from disk. Returns ErrNotLoggedIn if missing or empty.
 func LoadCredentials(path string) (*Credentials, error) {
 	path = ResolveCredentialsPath(path)
-	data, err := os.ReadFile(path)
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, ErrNotLoggedIn
 		}
 		return nil, fmt.Errorf("reading credentials: %w", err)
+	}
+	data, wasLegacyPlaintext, err := unprotectCredentialsData(raw)
+	if err != nil {
+		return nil, err
 	}
 	var creds Credentials
 	if err := json.Unmarshal(data, &creds); err != nil {
@@ -175,6 +183,10 @@ func LoadCredentials(path string) (*Credentials, error) {
 	}
 	if strings.TrimSpace(creds.AccessToken) == "" {
 		return nil, ErrNotLoggedIn
+	}
+	// Seamlessly upgrade legacy plaintext credentials to DPAPI-encrypted on Windows.
+	if wasLegacyPlaintext {
+		_ = SaveCredentials(path, &creds)
 	}
 	return &creds, nil
 }

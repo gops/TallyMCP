@@ -44,19 +44,30 @@ func SanitizeTallyResponseXML(data []byte) []byte {
 
 // Client handles communication with Tally ERP 9 / TallyPrime XML Server.
 type Client struct {
-	baseURL          string
-	httpClient       *http.Client
-	defaultCompany   string
-	querySem         chan struct{} // Capacity 1: guarantees strictly 1 query executing at any time (no parallel queries to Tally)
-	queueSem         chan struct{} // Capacity MaxQueueSize: buffers incoming queries before dropping/rejecting
-	throttleDuration time.Duration // Cooldown sleep between consecutive queries
-	cache            *MemoryCache  // In-memory TTL cache for instant lookup of static/master data
-	flight           Singleflight  // Coalesces concurrent identical cache misses
-	exePath          string        // Path to Tally executable
-	autoStart        bool          // Automatically start Tally if not running
-	launchMu         sync.Mutex    // Protects process start concurrency
-	auditMu          sync.Mutex    // Protects auditLogs slice
-	auditLogs        []AuditEntry  // Recent structured audit records
+	baseURL               string
+	httpClient            *http.Client
+	defaultCompany        string
+	querySem              chan struct{} // Capacity 1: guarantees strictly 1 query executing at any time (no parallel queries to Tally)
+	queueSem              chan struct{} // Capacity MaxQueueSize: buffers incoming queries before dropping/rejecting
+	throttleDuration      time.Duration // Cooldown sleep between consecutive queries
+	cache                 *MemoryCache  // In-memory TTL cache for instant lookup of static/master data
+	flight                Singleflight  // Coalesces concurrent identical cache misses
+	exePath               string        // Path to Tally executable
+	autoStart             bool          // Automatically start Tally if not running
+	lockedBeforeDate      string        // Period lock cutoff date (YYYYMMDD)
+	auditLogFile          string        // Optional JSONL audit log path
+	strictAccountingRules bool          // Enforce voucher-type/ledger-nature rules as errors
+	launchMu              sync.Mutex    // Protects process start concurrency
+	auditMu               sync.Mutex    // Protects auditLogs slice & auditLogFile
+	auditLogs             []AuditEntry  // Recent structured audit records
+	idempotencyMu         sync.Mutex
+	idempotencyResults    map[string]idempotencyEntry
+	recentPosts           map[string]time.Time
+}
+
+type idempotencyEntry struct {
+	result    *CreateVoucherResult
+	createdAt time.Time
 }
 
 // NewClient creates a new Tally XML Client.
@@ -97,13 +108,18 @@ func NewClient(cfg config.TallyConfig) *Client {
 		httpClient: &http.Client{
 			Timeout: timeout,
 		},
-		defaultCompany:   cfg.DefaultCompany,
-		querySem:         make(chan struct{}, 1),
-		queueSem:         make(chan struct{}, maxQueueSize),
-		throttleDuration: time.Duration(throttleMs) * time.Millisecond,
-		cache:            cache,
-		exePath:          cfg.ExePath,
-		autoStart:        cfg.AutoStart,
+		defaultCompany:        cfg.DefaultCompany,
+		querySem:              make(chan struct{}, 1),
+		queueSem:              make(chan struct{}, maxQueueSize),
+		throttleDuration:      time.Duration(throttleMs) * time.Millisecond,
+		cache:                 cache,
+		exePath:               cfg.ExePath,
+		autoStart:             cfg.AutoStart,
+		lockedBeforeDate:      strings.TrimSpace(cfg.LockedBeforeDate),
+		auditLogFile:          strings.TrimSpace(cfg.AuditLogFile),
+		strictAccountingRules: cfg.StrictAccountingRules,
+		idempotencyResults:    make(map[string]idempotencyEntry),
+		recentPosts:           make(map[string]time.Time),
 	}
 }
 
@@ -211,9 +227,13 @@ func (c *Client) doHTTP(ctx context.Context, xmlContent string) ([]byte, error) 
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	const maxTallyResponseBytes = 64 * 1024 * 1024 // 64 MiB safety cap
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxTallyResponseBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("reading Tally response: %w", err)
+	}
+	if len(body) > maxTallyResponseBytes {
+		return nil, fmt.Errorf("Tally response exceeded %d MB limit; narrow date range or filter criteria", maxTallyResponseBytes/(1024*1024))
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -1530,11 +1550,30 @@ func (c *Client) SummarizeVouchers(ctx context.Context, opts VoucherFilterOption
 
 func filterVoucherItems(items []VoucherItem, opts VoucherFilterOptions) []VoucherItem {
 	var filtered []VoucherItem
+	vTypeTarget := strings.TrimSpace(NormalizeVoucherTypeAlias(opts.VoucherType))
+	fromDate := CleanDate(opts.FromDate)
+	toDate := CleanDate(opts.ToDate)
 	partyLower := strings.ToLower(strings.TrimSpace(opts.Party))
 	ledgerLower := strings.ToLower(strings.TrimSpace(opts.Ledger))
 	searchLower := strings.ToLower(strings.TrimSpace(opts.Search))
 
 	for _, item := range items {
+		// VoucherType check (Tally Collection static variables do not reliably filter by VOUCHERTYPENAME)
+		if vTypeTarget != "" && !strings.EqualFold(strings.TrimSpace(item.VoucherTypeName), vTypeTarget) {
+			continue
+		}
+
+		// Date range check
+		if fromDate != "" || toDate != "" {
+			cleanVDate := CleanDate(item.Date)
+			if fromDate != "" && cleanVDate != "" && cleanVDate < fromDate {
+				continue
+			}
+			if toDate != "" && cleanVDate != "" && cleanVDate > toDate {
+				continue
+			}
+		}
+
 		// Party check
 		if partyLower != "" {
 			itemParty := strings.ToLower(item.PartyLedgerName)
@@ -1654,17 +1693,89 @@ func (c *Client) GetVoucherForCompany(ctx context.Context, company, masterID, vo
 		return nil, fmt.Errorf("unmarshaling voucher XML: %w", err)
 	}
 
+	normalizeVoucherDetailAttrs := func(vd *VoucherDetail) {
+		if vd.MasterID == "" {
+			vd.MasterID = vd.MasterIDAttr
+		}
+		if vd.VoucherTypeName == "" {
+			vd.VoucherTypeName = vd.VoucherTypeNameAttr
+		}
+		if vd.VoucherNumber == "" {
+			vd.VoucherNumber = vd.VoucherNumberAttr
+		}
+		if vd.Date == "" {
+			vd.Date = vd.DateAttr
+		}
+		if vd.EffectiveDate == "" {
+			vd.EffectiveDate = vd.EffectiveDateAttr
+		}
+		if vd.Reference == "" {
+			vd.Reference = vd.ReferenceAttr
+		}
+		if vd.PartyLedgerName == "" {
+			vd.PartyLedgerName = vd.PartyLedgerNameAttr
+		}
+		if vd.Amount == 0 && vd.AmountAttr != 0 {
+			vd.Amount = vd.AmountAttr
+		}
+		if vd.Narration == "" {
+			vd.Narration = vd.NarrationAttr
+		}
+		if vd.Guid == "" {
+			vd.Guid = vd.GuidAttr
+		}
+	}
+
 	var vouchers []VoucherDetail
 	for _, msg := range env.Body.Data.TallyMessages {
-		if msg.Voucher != nil && (msg.Voucher.VoucherTypeName != "" || msg.Voucher.VoucherNumber != "" || msg.Voucher.MasterID != "") {
-			vouchers = append(vouchers, *msg.Voucher)
+		if msg.Voucher != nil {
+			normalizeVoucherDetailAttrs(msg.Voucher)
+			if msg.Voucher.VoucherTypeName != "" || msg.Voucher.VoucherNumber != "" || msg.Voucher.MasterID != "" {
+				vouchers = append(vouchers, *msg.Voucher)
+			}
 		}
 	}
 	if len(vouchers) == 0 && len(env.Body.Data.Vouchers) > 0 {
+		for i := range env.Body.Data.Vouchers {
+			normalizeVoucherDetailAttrs(&env.Body.Data.Vouchers[i])
+		}
 		vouchers = env.Body.Data.Vouchers
 	}
 	if len(vouchers) == 0 && len(env.Body.Data.Collection.Vouchers) > 0 {
+		for i := range env.Body.Data.Collection.Vouchers {
+			normalizeVoucherDetailAttrs(&env.Body.Data.Collection.Vouchers[i])
+		}
 		vouchers = env.Body.Data.Collection.Vouchers
+	}
+
+	cleanMasterID := strings.TrimSpace(masterID)
+	cleanVoucherNo := strings.TrimSpace(voucherNo)
+	cleanVoucherType := strings.TrimSpace(voucherType)
+	cleanDate := CleanDate(date)
+
+	if cleanMasterID != "" && len(vouchers) > 0 {
+		var matched []VoucherDetail
+		for _, cand := range vouchers {
+			if strings.TrimSpace(cand.MasterID) == cleanMasterID || strings.EqualFold(strings.TrimSpace(cand.Guid), cleanMasterID) {
+				matched = append(matched, cand)
+			}
+		}
+		vouchers = matched
+	} else if cleanVoucherNo != "" && len(vouchers) > 0 {
+		var matched []VoucherDetail
+		for _, cand := range vouchers {
+			if !strings.EqualFold(strings.TrimSpace(cand.VoucherNumber), cleanVoucherNo) {
+				continue
+			}
+			if cleanVoucherType != "" && !strings.EqualFold(strings.TrimSpace(cand.VoucherTypeName), cleanVoucherType) {
+				continue
+			}
+			if cleanDate != "" && CleanDate(cand.Date) != cleanDate {
+				continue
+			}
+			matched = append(matched, cand)
+		}
+		vouchers = matched
 	}
 
 	if len(vouchers) == 0 {
@@ -1673,6 +1784,13 @@ func (c *Client) GetVoucherForCompany(ctx context.Context, company, masterID, vo
 			ident = masterID
 		}
 		return nil, fmt.Errorf("voucher not found for identifier %q", ident)
+	}
+	if len(vouchers) > 1 {
+		var desc []string
+		for i := 0; i < len(vouchers) && i < 5; i++ {
+			desc = append(desc, fmt.Sprintf("master_id=%q type=%q number=%q date=%s", vouchers[i].MasterID, vouchers[i].VoucherTypeName, vouchers[i].VoucherNumber, CleanDate(vouchers[i].Date)))
+		}
+		return nil, fmt.Errorf("ambiguous voucher lookup: %d vouchers matched (%s); pass master_id or narrow with voucher_type and date", len(vouchers), strings.Join(desc, "; "))
 	}
 
 	v := vouchers[0]
@@ -1698,6 +1816,14 @@ func (c *Client) GetVoucherForCompany(ctx context.Context, company, masterID, vo
 		}
 		for j := range v.LedgerEntries[i].BankAllocations {
 			v.LedgerEntries[i].BankAllocations[j].Amount = round2(v.LedgerEntries[i].BankAllocations[j].Amount)
+		}
+		if len(v.LedgerEntries[i].CategoryAllocations) == 0 && len(v.LedgerEntries[i].CategoryAllocationsAlt) > 0 {
+			v.LedgerEntries[i].CategoryAllocations = v.LedgerEntries[i].CategoryAllocationsAlt
+		}
+		for j := range v.LedgerEntries[i].CategoryAllocations {
+			for k := range v.LedgerEntries[i].CategoryAllocations[j].CostCentreAllocations {
+				v.LedgerEntries[i].CategoryAllocations[j].CostCentreAllocations[k].Amount = round2(v.LedgerEntries[i].CategoryAllocations[j].CostCentreAllocations[k].Amount)
+			}
 		}
 	}
 

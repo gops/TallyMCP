@@ -67,6 +67,12 @@ type TallyConfig struct {
 	ExePath string `yaml:"exe_path"`
 	// AutoStart automatically attempts to start Tally if it is not running when needed.
 	AutoStart bool `yaml:"auto_start"`
+	// LockedBeforeDate rejects any voucher create/update/alter/cancel/delete on or before this date (YYYYMMDD or YYYY-MM-DD).
+	LockedBeforeDate string `yaml:"locked_before_date"`
+	// AuditLogFile optionally specifies a file path to append structured JSONL audit logs for every mutation.
+	AuditLogFile string `yaml:"audit_log_file"`
+	// StrictAccountingRules enforces voucher-type/ledger-nature rules (e.g. Contra Cash/Bank only) as hard errors instead of warnings.
+	StrictAccountingRules bool `yaml:"strict_accounting_rules"`
 }
 
 // AuthConfig defines API key / Bearer token security for local network access.

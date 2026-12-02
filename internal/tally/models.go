@@ -425,17 +425,27 @@ type LedgerStatementResult struct {
 // VoucherDetail represents a full voucher drilldown with complete accounting and inventory splits.
 type VoucherDetail struct {
 	MasterID             string                  `xml:"MASTERID,omitempty" json:"master_id,omitempty"`
+	MasterIDAttr         string                  `xml:"MASTERID,attr" json:"-"`
 	VoucherTypeName      string                  `xml:"VOUCHERTYPENAME" json:"voucher_type"`
+	VoucherTypeNameAttr  string                  `xml:"VOUCHERTYPENAME,attr" json:"-"`
 	VoucherNumber        string                  `xml:"VOUCHERNUMBER" json:"voucher_number"`
+	VoucherNumberAttr    string                  `xml:"VOUCHERNUMBER,attr" json:"-"`
 	Date                 string                  `xml:"DATE" json:"date"`
+	DateAttr             string                  `xml:"DATE,attr" json:"-"`
 	EffectiveDate        string                  `xml:"EFFECTIVEDATE,omitempty" json:"effective_date,omitempty"`
+	EffectiveDateAttr    string                  `xml:"EFFECTIVEDATE,attr" json:"-"`
 	Reference            string                  `xml:"REFERENCE,omitempty" json:"reference,omitempty"`
+	ReferenceAttr        string                  `xml:"REFERENCE,attr" json:"-"`
 	ReferenceDate        string                  `xml:"REFERENCEDATE,omitempty" json:"reference_date,omitempty"`
 	PartyLedgerName      string                  `xml:"PARTYLEDGERNAME,omitempty" json:"party_ledger_name,omitempty"`
+	PartyLedgerNameAttr  string                  `xml:"PARTYLEDGERNAME,attr" json:"-"`
 	PartyName            string                  `xml:"PARTYNAME,omitempty" json:"party_name,omitempty"`
 	Amount               float64                 `xml:"AMOUNT" json:"amount"`
+	AmountAttr           float64                 `xml:"AMOUNT,attr" json:"-"`
 	Narration            string                  `xml:"NARRATION,omitempty" json:"narration,omitempty"`
+	NarrationAttr        string                  `xml:"NARRATION,attr" json:"-"`
 	Guid                 string                  `xml:"GUID,omitempty" json:"-"`
+	GuidAttr             string                  `xml:"GUID,attr" json:"-"`
 	AllLedgerEntries     []VoucherLedgerEntry    `xml:"ALLLEDGERENTRIES.LIST" json:"-"`
 	LedgerEntriesList    []VoucherLedgerEntry    `xml:"LEDGERENTRIES.LIST" json:"-"`
 	LedgerEntries        []VoucherLedgerEntry    `xml:"-" json:"ledger_entries,omitempty"`
@@ -447,13 +457,28 @@ type VoucherDetail struct {
 
 // VoucherLedgerEntry represents an individual debit or credit leg of a voucher.
 type VoucherLedgerEntry struct {
-	LedgerName         string           `xml:"LEDGERNAME" json:"ledger_name"`
-	Amount             float64          `xml:"AMOUNT" json:"amount"`
-	IsDeemedPositive   string           `xml:"ISDEEMEDPOSITIVE,omitempty" json:"-"`
-	BillAllocations    []BillAllocation `xml:"BILLALLOCATIONS.LIST" json:"bill_allocations,omitempty"`
-	BillAllocationsAlt []BillAllocation `xml:"BILLALLOCATIONS" json:"-"`
-	BankAllocations    []BankAllocation `xml:"BANKALLOCATIONS.LIST" json:"bank_allocations,omitempty"`
-	BankAllocationsAlt []BankAllocation `xml:"BANKALLOCATIONS" json:"-"`
+	LedgerName             string               `xml:"LEDGERNAME" json:"ledger_name"`
+	Amount                 float64              `xml:"AMOUNT" json:"amount"`
+	IsDeemedPositive       string               `xml:"ISDEEMEDPOSITIVE,omitempty" json:"-"`
+	BillAllocations        []BillAllocation     `xml:"BILLALLOCATIONS.LIST" json:"bill_allocations,omitempty"`
+	BillAllocationsAlt     []BillAllocation     `xml:"BILLALLOCATIONS" json:"-"`
+	BankAllocations        []BankAllocation     `xml:"BANKALLOCATIONS.LIST" json:"bank_allocations,omitempty"`
+	BankAllocationsAlt     []BankAllocation     `xml:"BANKALLOCATIONS" json:"-"`
+	CategoryAllocations    []CategoryAllocation `xml:"CATEGORYALLOCATIONS.LIST" json:"category_allocations,omitempty"`
+	CategoryAllocationsAlt []CategoryAllocation `xml:"CATEGORYALLOCATIONS" json:"-"`
+}
+
+// CategoryAllocation represents a Tally Cost Category allocation on a ledger entry.
+type CategoryAllocation struct {
+	Category              string                 `xml:"CATEGORY" json:"category"`
+	IsDeemedPositive      string                 `xml:"ISDEEMEDPOSITIVE,omitempty" json:"-"`
+	CostCentreAllocations []CostCentreAllocation `xml:"COSTCENTREALLOCATIONS.LIST" json:"cost_centre_allocations,omitempty"`
+}
+
+// CostCentreAllocation represents a Tally Cost Centre split within a Cost Category.
+type CostCentreAllocation struct {
+	Name   string  `xml:"NAME" json:"name"`
+	Amount float64 `xml:"AMOUNT" json:"amount"`
 }
 
 // BillAllocation represents invoice reference tracking (New Ref, Agst Ref, Advance, On Account).
@@ -523,45 +548,51 @@ type BillAllocationInput struct {
 
 // InventoryEntryInput represents a stock line item when creating/previewing an invoice voucher.
 type InventoryEntryInput struct {
-	StockItemName    string  `json:"stock_item_name"`
-	Rate             string  `json:"rate,omitempty"`
-	BilledQty        string  `json:"billed_qty,omitempty"`
-	ActualQty        string  `json:"actual_qty,omitempty"`
-	Amount           float64 `json:"amount"`
-	IsDebit          bool    `json:"is_debit,omitempty"`
-	IsDeemedPositive string  `json:"-"`
-	GodownName       string  `json:"godown_name,omitempty"`
-	BatchName        string  `json:"batch_name,omitempty"`
+	StockItemName    string            `json:"stock_item_name"`
+	ResolvedFrom     string            `json:"resolved_from,omitempty"`
+	Rate             string            `json:"rate,omitempty"`
+	BilledQty        string            `json:"billed_qty,omitempty"`
+	ActualQty        string            `json:"actual_qty,omitempty"`
+	Amount           float64           `json:"amount"`
+	IsDebit          bool              `json:"is_debit,omitempty"`
+	IsDeemedPositive string            `json:"-"`
+	GodownName       string            `json:"godown_name,omitempty"`
+	BatchName        string            `json:"batch_name,omitempty"`
+	BatchAllocations []BatchAllocation `json:"batch_allocations,omitempty"`
 }
 
 // VoucherEntryInput represents one ledger leg when creating/previewing a voucher.
 type VoucherEntryInput struct {
-	LedgerName       string                `json:"ledger_name"`
-	ResolvedFrom     string                `json:"resolved_from,omitempty"`
-	Amount           float64               `json:"amount"` // Tally sign: negative=Debit, positive=Credit
-	IsDebit          bool                  `json:"is_debit"`
-	IsDeemedPositive string                `json:"-"`
-	BillAllocations  []BillAllocationInput `json:"bill_allocations,omitempty"`
-	BankAllocations  []BankAllocation      `json:"bank_allocations,omitempty"`
+	LedgerName          string                `json:"ledger_name"`
+	ResolvedFrom        string                `json:"resolved_from,omitempty"`
+	Amount              float64               `json:"amount"` // Tally sign: negative=Debit, positive=Credit
+	IsDebit             bool                  `json:"is_debit"`
+	IsDeemedPositive    string                `json:"-"`
+	BillAllocations     []BillAllocationInput `json:"bill_allocations,omitempty"`
+	BankAllocations     []BankAllocation      `json:"bank_allocations,omitempty"`
+	CategoryAllocations []CategoryAllocation  `json:"category_allocations,omitempty"`
 }
 
 // CreateVoucherResult represents the preview or creation result of tally_create_voucher.
 type CreateVoucherResult struct {
-	Status           string                `json:"status"` // "preview" or "created"
-	Valid            bool                  `json:"valid"`
-	Company          string                `json:"company,omitempty"`
-	VoucherType      string                `json:"voucher_type"`
-	Date             string                `json:"date"`
-	VoucherNumber    string                `json:"voucher_number,omitempty"`
-	Reference        string                `json:"reference,omitempty"`
-	PartyLedger      string                `json:"party_ledger,omitempty"`
-	Narration        string                `json:"narration,omitempty"`
-	TotalDebit       float64               `json:"total_debit"`
-	TotalCredit      float64               `json:"total_credit"`
-	Entries          []VoucherEntryInput   `json:"entries"`
-	InventoryEntries []InventoryEntryInput `json:"inventory_entries,omitempty"`
-	DuplicateWarning string                `json:"duplicate_warning,omitempty"`
-	Hint             string                `json:"hint,omitempty"`
+	Status             string                `json:"status"` // "preview" or "created"
+	Valid              bool                  `json:"valid"`
+	Company            string                `json:"company,omitempty"`
+	VoucherType        string                `json:"voucher_type"`
+	Date               string                `json:"date"`
+	VoucherNumber      string                `json:"voucher_number,omitempty"`
+	Reference          string                `json:"reference,omitempty"`
+	PartyLedger        string                `json:"party_ledger,omitempty"`
+	Narration          string                `json:"narration,omitempty"`
+	TotalDebit         float64               `json:"total_debit"`
+	TotalCredit        float64               `json:"total_credit"`
+	Entries            []VoucherEntryInput   `json:"entries"`
+	InventoryEntries   []InventoryEntryInput `json:"inventory_entries,omitempty"`
+	DuplicateWarning   string                `json:"duplicate_warning,omitempty"`
+	AccountingWarnings []string              `json:"accounting_warnings,omitempty"`
+	IdempotencyKey     string                `json:"idempotency_key,omitempty"`
+	IdempotentReplay   bool                  `json:"idempotent_replay,omitempty"`
+	Hint               string                `json:"hint,omitempty"`
 }
 
 // GSTComponentTotals holds CGST/SGST/IGST/Cess amounts.
@@ -591,20 +622,22 @@ type CreateStockItemResult struct {
 
 // AlterVoucherResult represents the preview or execution result of tally_alter_voucher / tally_cancel_voucher.
 type AlterVoucherResult struct {
-	Status        string              `json:"status"` // "preview", "altered", or "cancelled"
-	Action        string              `json:"action"` // "Alter" or "Cancel"
-	Valid         bool                `json:"valid"`
-	Company       string              `json:"company,omitempty"`
-	MasterID      string              `json:"master_id,omitempty"`
-	VoucherType   string              `json:"voucher_type"`
-	VoucherNumber string              `json:"voucher_number,omitempty"`
-	Date          string              `json:"date"`
-	PartyLedger   string              `json:"party_ledger,omitempty"`
-	Narration     string              `json:"narration,omitempty"`
-	TotalDebit    float64             `json:"total_debit,omitempty"`
-	TotalCredit   float64             `json:"total_credit,omitempty"`
-	Entries       []VoucherEntryInput `json:"entries,omitempty"`
-	Hint          string              `json:"hint,omitempty"`
+	Status             string                `json:"status"` // "preview", "altered", or "cancelled"
+	Action             string                `json:"action"` // "Alter" or "Cancel"
+	Valid              bool                  `json:"valid"`
+	Company            string                `json:"company,omitempty"`
+	MasterID           string                `json:"master_id,omitempty"`
+	VoucherType        string                `json:"voucher_type"`
+	VoucherNumber      string                `json:"voucher_number,omitempty"`
+	Date               string                `json:"date"`
+	PartyLedger        string                `json:"party_ledger,omitempty"`
+	Narration          string                `json:"narration,omitempty"`
+	TotalDebit         float64               `json:"total_debit,omitempty"`
+	TotalCredit        float64               `json:"total_credit,omitempty"`
+	Entries            []VoucherEntryInput   `json:"entries,omitempty"`
+	InventoryEntries   []InventoryEntryInput `json:"inventory_entries,omitempty"`
+	AccountingWarnings []string              `json:"accounting_warnings,omitempty"`
+	Hint               string                `json:"hint,omitempty"`
 }
 
 // GSTBucketTotals summarizes B2B or B2C invoice totals.
@@ -807,13 +840,14 @@ type VoucherSnapshot struct {
 
 // UpdateVoucherResult describes the preview or applied outcome of tally_update_voucher.
 type UpdateVoucherResult struct {
-	Status   string           `json:"status"` // "preview", "updated"
-	DryRun   bool             `json:"dry_run"`
-	Company  string           `json:"company,omitempty"`
-	MasterID string           `json:"master_id,omitempty"`
-	Before   *VoucherSnapshot `json:"before,omitempty"`
-	After    *VoucherSnapshot `json:"after,omitempty"`
-	Hint     string           `json:"hint,omitempty"`
+	Status             string           `json:"status"` // "preview", "updated"
+	DryRun             bool             `json:"dry_run"`
+	Company            string           `json:"company,omitempty"`
+	MasterID           string           `json:"master_id,omitempty"`
+	Before             *VoucherSnapshot `json:"before,omitempty"`
+	After              *VoucherSnapshot `json:"after,omitempty"`
+	AccountingWarnings []string         `json:"accounting_warnings,omitempty"`
+	Hint               string           `json:"hint,omitempty"`
 }
 
 // DeleteVoucherResult describes the preview or applied outcome of tally_delete_voucher.
@@ -824,4 +858,70 @@ type DeleteVoucherResult struct {
 	MasterID string           `json:"master_id"`
 	Voucher  *VoucherSnapshot `json:"voucher,omitempty"`
 	Hint     string           `json:"hint,omitempty"`
+}
+
+// CreateVoucherOptions holds parameters for creating a single voucher (used in batch and idempotent workflows).
+type CreateVoucherOptions struct {
+	Company          string                `json:"company,omitempty"`
+	VoucherType      string                `json:"voucher_type"`
+	Date             string                `json:"date,omitempty"`
+	VoucherNumber    string                `json:"voucher_number,omitempty"`
+	Reference        string                `json:"reference,omitempty"`
+	PartyLedger      string                `json:"party_ledger,omitempty"`
+	Narration        string                `json:"narration,omitempty"`
+	Entries          []VoucherEntryInput   `json:"entries"`
+	InventoryEntries []InventoryEntryInput `json:"inventory_entries,omitempty"`
+	Preview          bool                  `json:"preview,omitempty"`
+	AllowDuplicate   bool                  `json:"allow_duplicate,omitempty"`
+	IdempotencyKey   string                `json:"idempotency_key,omitempty"`
+}
+
+// BatchVoucherItemResult summarizes a single voucher's validation/import status in a batch.
+type BatchVoucherItemResult struct {
+	Index            int      `json:"index"`
+	VoucherType      string   `json:"voucher_type"`
+	Date             string   `json:"date"`
+	VoucherNumber    string   `json:"voucher_number,omitempty"`
+	PartyLedger      string   `json:"party_ledger,omitempty"`
+	TotalAmount      float64  `json:"total_amount"`
+	Status           string   `json:"status"` // "preview", "created", "error"
+	DuplicateWarning string   `json:"duplicate_warning,omitempty"`
+	Warnings         []string `json:"warnings,omitempty"`
+	Error            string   `json:"error,omitempty"`
+}
+
+// BatchVouchersResult summarizes a batch voucher preview or import operation.
+type BatchVouchersResult struct {
+	Status     string                   `json:"status"` // "preview", "created", "partial"
+	DryRun     bool                     `json:"dry_run"`
+	Company    string                   `json:"company,omitempty"`
+	Total      int                      `json:"total"`
+	ValidCount int                      `json:"valid_count"`
+	ErrorCount int                      `json:"error_count"`
+	ChunksSent int                      `json:"chunks_sent,omitempty"`
+	Items      []BatchVoucherItemResult `json:"items"`
+	Hint       string                   `json:"hint,omitempty"`
+}
+
+// MonthEndIssue represents a single accounting anomaly flagged during month-end close checks.
+type MonthEndIssue struct {
+	Category string  `json:"category"` // "suspense_balance", "negative_cash_bank", "negative_stock", "unreconciled_bank", "opening_balance_diff"
+	Severity string  `json:"severity"` // "high", "medium", "info"
+	Name     string  `json:"name"`
+	Detail   string  `json:"detail"`
+	Amount   float64 `json:"amount,omitempty"`
+}
+
+// MonthEndCheckResult summarizes key accounting close health checks in a single call.
+type MonthEndCheckResult struct {
+	Company               string          `json:"company,omitempty"`
+	AsOnDate              string          `json:"as_on_date"`
+	Healthy               bool            `json:"healthy"`
+	IssueCount            int             `json:"issue_count"`
+	SuspenseLedgers       int             `json:"suspense_ledgers"`
+	NegativeCashBankCount int             `json:"negative_cash_bank_count"`
+	NegativeStockCount    int             `json:"negative_stock_count"`
+	UnreconciledBankCount int             `json:"unreconciled_bank_count"`
+	OpeningBalanceDiff    float64         `json:"opening_balance_diff"`
+	Issues                []MonthEndIssue `json:"issues,omitempty"`
 }

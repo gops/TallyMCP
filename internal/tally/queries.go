@@ -3,7 +3,9 @@ package tally
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"strings"
+	"sync"
 	"text/template"
 	"time"
 )
@@ -216,7 +218,7 @@ const getVoucherTemplate = `<ENVELOPE>
           <COLLECTION NAME="SingleVoucherColl" ISMODIFY="No">
             <TYPE>Voucher</TYPE>
             <FILTER>VoucherFilter</FILTER>
-            <FETCH>Date, EffectiveDate, VoucherTypeName, VoucherNumber, Reference, ReferenceDate, PartyLedgerName, PartyName, Amount, Narration, MasterId, Guid, AllLedgerEntries.List.*, LedgerEntries.List.*, AllLedgerEntries.BillAllocations.List.*, AllLedgerEntries.BankAllocations.List.*, AllInventoryEntries.List.*, InventoryEntries.List.*, AllInventoryEntries.BatchAllocations.List.*, AllInventoryEntries.AccountingAllocations.List.*</FETCH>
+            <FETCH>Date, EffectiveDate, VoucherTypeName, VoucherNumber, Reference, ReferenceDate, PartyLedgerName, PartyName, Amount, Narration, MasterId, Guid, AllLedgerEntries.List.*, LedgerEntries.List.*, AllLedgerEntries.BillAllocations.List.*, AllLedgerEntries.BankAllocations.List.*, AllLedgerEntries.CategoryAllocations.List.*, AllLedgerEntries.CategoryAllocations.CostCentreAllocations.List.*, AllInventoryEntries.List.*, InventoryEntries.List.*, AllInventoryEntries.BatchAllocations.List.*, AllInventoryEntries.AccountingAllocations.List.*</FETCH>
           </COLLECTION>
           <SYSTEM TYPE="Formulae" NAME="VoucherFilter">{{.VoucherFilterFormula}}</SYSTEM>
         </TDLMESSAGE>
@@ -426,10 +428,20 @@ const exportPDFTemplate = `<ENVELOPE>
   </BODY>
 </ENVELOPE>`
 
+var parsedTemplateCache sync.Map
+
 func executeTemplate(name, tmplStr string, data any) (string, error) {
-	tmpl, err := template.New(name).Parse(tmplStr)
-	if err != nil {
-		return "", fmt.Errorf("parsing template %s: %w", name, err)
+	cacheKey := name + "\x00" + tmplStr
+	var tmpl *template.Template
+	if cached, ok := parsedTemplateCache.Load(cacheKey); ok {
+		tmpl = cached.(*template.Template)
+	} else {
+		parsed, err := template.New(name).Parse(tmplStr)
+		if err != nil {
+			return "", fmt.Errorf("parsing template %s: %w", name, err)
+		}
+		actual, _ := parsedTemplateCache.LoadOrStore(cacheKey, parsed)
+		tmpl = actual.(*template.Template)
 	}
 	var buf bytes.Buffer
 	if err := tmpl.Execute(&buf, data); err != nil {
@@ -833,14 +845,14 @@ func buildLedgerMutationXML(action string, opts LedgerWriteOptions) (string, err
 	hasState := false
 	if opts.State != nil {
 		stateVal = strings.TrimSpace(*opts.State)
-		hasState = stateVal != ""
+		hasState = true
 	}
 
 	var countryVal string
 	hasCountry := false
 	if opts.Country != nil {
 		countryVal = strings.TrimSpace(*opts.Country)
-		hasCountry = countryVal != ""
+		hasCountry = true
 	}
 
 	var panVal string
@@ -869,8 +881,14 @@ func buildLedgerMutationXML(action string, opts LedgerWriteOptions) (string, err
 		BillType string
 		Amount   float64
 	}
+	if opts.OpeningBalance != nil && (math.IsNaN(*opts.OpeningBalance) || math.IsInf(*opts.OpeningBalance, 0)) {
+		return "", fmt.Errorf("opening_balance must be a finite number")
+	}
 	escapedBills := make([]xmlOpeningBill, 0, len(opts.OpeningBills))
-	for _, b := range opts.OpeningBills {
+	for i, b := range opts.OpeningBills {
+		if math.IsNaN(b.Amount) || math.IsInf(b.Amount, 0) {
+			return "", fmt.Errorf("opening_bills[%d] amount must be a finite number", i)
+		}
 		escapedBills = append(escapedBills, xmlOpeningBill{
 			Name:     XMLEscapeValue(b.Name),
 			BillType: XMLEscapeValue(b.BillType),
@@ -900,7 +918,7 @@ func buildLedgerMutationXML(action string, opts LedgerWriteOptions) (string, err
 		"MaintainBillByBill":  opts.MaintainBillByBill != nil && *opts.MaintainBillByBill,
 		"HasCreditPeriod":     hasCreditPeriod,
 		"CreditPeriod":        XMLEscapeValue(creditPeriodVal),
-		"HasAddress":          opts.HasAddress && len(escapedAddr) > 0,
+		"HasAddress":          opts.HasAddress,
 		"Address":             escapedAddr,
 		"ReplaceOpeningBills": opts.ReplaceOpeningBills,
 		"OpeningBills":        escapedBills,
@@ -912,20 +930,7 @@ func buildLedgerMutationXML(action string, opts LedgerWriteOptions) (string, err
 	return executeTemplate("mutateLedger", mutateLedgerTemplate, data)
 }
 
-const createVoucherTemplate = `<ENVELOPE>
-  <HEADER>
-    <TALLYREQUEST>Import Data</TALLYREQUEST>
-  </HEADER>
-  <BODY>
-    <IMPORTDATA>
-      <REQUESTDESC>
-        <REPORTNAME>Vouchers</REPORTNAME>
-        <STATICVARIABLES>
-          {{if .Company}}<SVCURRENTCOMPANY>{{.Company}}</SVCURRENTCOMPANY>{{end}}
-        </STATICVARIABLES>
-      </REQUESTDESC>
-      <REQUESTDATA>
-        <TALLYMESSAGE xmlns:UDF="TallyUDF">
+const voucherBodyTemplate = `        <TALLYMESSAGE xmlns:UDF="TallyUDF">
           <VOUCHER VCHTYPE="{{.VoucherTypeAttr}}" ACTION="{{.Action}}" OBJVIEW="{{.ObjView}}">
             {{if .MasterID}}<MASTERID>{{.MasterID}}</MASTERID>{{end}}
             <DATE>{{.Date}}</DATE>
@@ -957,6 +962,18 @@ const createVoucherTemplate = `<ENVELOPE>
                 {{if ne .Amount 0.0}}<AMOUNT>{{printf "%.2f" .Amount}}</AMOUNT>{{end}}
               </BANKALLOCATIONS.LIST>
               {{end}}
+              {{range .CategoryAllocations}}
+              <CATEGORYALLOCATIONS.LIST>
+                <CATEGORY>{{.Category}}</CATEGORY>
+                {{if .IsDeemedPositive}}<ISDEEMEDPOSITIVE>{{.IsDeemedPositive}}</ISDEEMEDPOSITIVE>{{end}}
+                {{range .CostCentreAllocations}}
+                <COSTCENTREALLOCATIONS.LIST>
+                  <NAME>{{.Name}}</NAME>
+                  <AMOUNT>{{printf "%.2f" .Amount}}</AMOUNT>
+                </COSTCENTREALLOCATIONS.LIST>
+                {{end}}
+              </CATEGORYALLOCATIONS.LIST>
+              {{end}}
             </ALLLEDGERENTRIES.LIST>
             {{end}}
             {{range .InventoryEntries}}
@@ -967,7 +984,17 @@ const createVoucherTemplate = `<ENVELOPE>
               <AMOUNT>{{printf "%.2f" .Amount}}</AMOUNT>
               {{if .ActualQty}}<ACTUALQTY>{{.ActualQty}}</ACTUALQTY>{{end}}
               {{if .BilledQty}}<BILLEDQTY>{{.BilledQty}}</BILLEDQTY>{{end}}
-              {{if or .GodownName .BatchName}}
+              {{if .BatchAllocations}}
+              {{range .BatchAllocations}}
+              <BATCHALLOCATIONS.LIST>
+                {{if .GodownName}}<GODOWNNAME>{{.GodownName}}</GODOWNNAME>{{end}}
+                {{if .BatchName}}<BATCHNAME>{{.BatchName}}</BATCHNAME>{{end}}
+                <AMOUNT>{{printf "%.2f" .Amount}}</AMOUNT>
+                {{if .ActualQty}}<ACTUALQTY>{{.ActualQty}}</ACTUALQTY>{{end}}
+                {{if .BilledQty}}<BILLEDQTY>{{.BilledQty}}</BILLEDQTY>{{end}}
+              </BATCHALLOCATIONS.LIST>
+              {{end}}
+              {{else if or .GodownName .BatchName}}
               <BATCHALLOCATIONS.LIST>
                 {{if .GodownName}}<GODOWNNAME>{{.GodownName}}</GODOWNNAME>{{end}}
                 {{if .BatchName}}<BATCHNAME>{{.BatchName}}</BATCHNAME>{{end}}
@@ -979,7 +1006,42 @@ const createVoucherTemplate = `<ENVELOPE>
             </ALLINVENTORYENTRIES.LIST>
             {{end}}
           </VOUCHER>
-        </TALLYMESSAGE>
+        </TALLYMESSAGE>`
+
+const createVoucherTemplate = `<ENVELOPE>
+  <HEADER>
+    <TALLYREQUEST>Import Data</TALLYREQUEST>
+  </HEADER>
+  <BODY>
+    <IMPORTDATA>
+      <REQUESTDESC>
+        <REPORTNAME>Vouchers</REPORTNAME>
+        <STATICVARIABLES>
+          {{if .Company}}<SVCURRENTCOMPANY>{{.Company}}</SVCURRENTCOMPANY>{{end}}
+        </STATICVARIABLES>
+      </REQUESTDESC>
+      <REQUESTDATA>
+` + voucherBodyTemplate + `
+      </REQUESTDATA>
+    </IMPORTDATA>
+  </BODY>
+</ENVELOPE>`
+
+const batchVouchersTemplate = `<ENVELOPE>
+  <HEADER>
+    <TALLYREQUEST>Import Data</TALLYREQUEST>
+  </HEADER>
+  <BODY>
+    <IMPORTDATA>
+      <REQUESTDESC>
+        <REPORTNAME>Vouchers</REPORTNAME>
+        <STATICVARIABLES>
+          {{if .Company}}<SVCURRENTCOMPANY>{{.Company}}</SVCURRENTCOMPANY>{{end}}
+        </STATICVARIABLES>
+      </REQUESTDESC>
+      <REQUESTDATA>
+{{range .Vouchers}}` + voucherBodyTemplate + `
+{{end}}
       </REQUESTDATA>
     </IMPORTDATA>
   </BODY>
@@ -995,17 +1057,32 @@ func BuildAlterVoucherXML(company, action, masterID, voucherType, date, voucherN
 	return buildVoucherActionXML(company, action, masterID, voucherType, date, voucherNumber, reference, partyLedger, narration, isCancelled, entries, inventoryEntries)
 }
 
-func buildVoucherActionXML(company, action, masterID, voucherType, date, voucherNumber, reference, partyLedger, narration string, isCancelled bool, entries []VoucherEntryInput, inventoryEntries []InventoryEntryInput) (string, error) {
-	cleanType := SanitizeTDLString(voucherType)
+// VoucherActionSpec describes a single voucher Create/Alter/Delete action for single or batch XML generation.
+type VoucherActionSpec struct {
+	Action           string
+	MasterID         string
+	VoucherType      string
+	Date             string
+	VoucherNumber    string
+	Reference        string
+	PartyLedger      string
+	Narration        string
+	IsCancelled      bool
+	Entries          []VoucherEntryInput
+	InventoryEntries []InventoryEntryInput
+}
+
+func buildVoucherTemplateData(spec VoucherActionSpec) (map[string]any, error) {
+	cleanType := SanitizeTDLString(spec.VoucherType)
 	if cleanType == "" {
-		return "", fmt.Errorf("voucher_type cannot be empty")
+		return nil, fmt.Errorf("voucher_type cannot be empty")
 	}
-	cleanDate := CleanDate(date)
+	cleanDate := CleanDate(spec.Date)
 	if cleanDate == "" {
-		return "", fmt.Errorf("date cannot be empty")
+		return nil, fmt.Errorf("date cannot be empty")
 	}
-	if !isCancelled && !strings.EqualFold(strings.TrimSpace(action), "Delete") && len(entries) < 2 {
-		return "", fmt.Errorf("at least 2 ledger entries are required")
+	if !spec.IsCancelled && !strings.EqualFold(strings.TrimSpace(spec.Action), "Delete") && len(spec.Entries) < 2 {
+		return nil, fmt.Errorf("at least 2 ledger entries are required")
 	}
 
 	type xmlBill struct {
@@ -1021,15 +1098,25 @@ func buildVoucherActionXML(company, action, masterID, voucherType, date, voucher
 		BankersDate      string
 		Amount           float64
 	}
-	type xmlEntry struct {
-		LedgerName       string
-		IsDeemedPositive string
-		Amount           float64
-		BillAllocations  []xmlBill
-		BankAllocations  []xmlBank
+	type xmlCostCentre struct {
+		Name   string
+		Amount float64
 	}
-	escapedEntries := make([]xmlEntry, 0, len(entries))
-	for _, e := range entries {
+	type xmlCategory struct {
+		Category              string
+		IsDeemedPositive      string
+		CostCentreAllocations []xmlCostCentre
+	}
+	type xmlEntry struct {
+		LedgerName          string
+		IsDeemedPositive    string
+		Amount              float64
+		BillAllocations     []xmlBill
+		BankAllocations     []xmlBank
+		CategoryAllocations []xmlCategory
+	}
+	escapedEntries := make([]xmlEntry, 0, len(spec.Entries))
+	for _, e := range spec.Entries {
 		var bills []xmlBill
 		for _, b := range e.BillAllocations {
 			bName := strings.TrimSpace(b.Name)
@@ -1053,15 +1140,38 @@ func buildVoucherActionXML(company, action, masterID, voucherType, date, voucher
 				Amount:           bk.Amount,
 			})
 		}
+		var cats []xmlCategory
+		for _, cat := range e.CategoryAllocations {
+			var centres []xmlCostCentre
+			for _, cc := range cat.CostCentreAllocations {
+				centres = append(centres, xmlCostCentre{
+					Name:   XMLEscapeValue(cc.Name),
+					Amount: cc.Amount,
+				})
+			}
+			cats = append(cats, xmlCategory{
+				Category:              XMLEscapeValue(cat.Category),
+				IsDeemedPositive:      cat.IsDeemedPositive,
+				CostCentreAllocations: centres,
+			})
+		}
 		escapedEntries = append(escapedEntries, xmlEntry{
-			LedgerName:       XMLEscapeValue(e.LedgerName),
-			IsDeemedPositive: e.IsDeemedPositive,
-			Amount:           e.Amount,
-			BillAllocations:  bills,
-			BankAllocations:  banks,
+			LedgerName:          XMLEscapeValue(e.LedgerName),
+			IsDeemedPositive:    e.IsDeemedPositive,
+			Amount:              e.Amount,
+			BillAllocations:     bills,
+			BankAllocations:     banks,
+			CategoryAllocations: cats,
 		})
 	}
 
+	type xmlBatch struct {
+		GodownName string
+		BatchName  string
+		Amount     float64
+		ActualQty  string
+		BilledQty  string
+	}
 	type xmlInv struct {
 		StockItemName    string
 		IsDeemedPositive string
@@ -1071,9 +1181,20 @@ func buildVoucherActionXML(company, action, masterID, voucherType, date, voucher
 		Amount           float64
 		GodownName       string
 		BatchName        string
+		BatchAllocations []xmlBatch
 	}
-	escapedInv := make([]xmlInv, 0, len(inventoryEntries))
-	for _, inv := range inventoryEntries {
+	escapedInv := make([]xmlInv, 0, len(spec.InventoryEntries))
+	for _, inv := range spec.InventoryEntries {
+		var batches []xmlBatch
+		for _, b := range inv.BatchAllocations {
+			batches = append(batches, xmlBatch{
+				GodownName: XMLEscapeValue(b.GodownName),
+				BatchName:  XMLEscapeValue(b.BatchName),
+				Amount:     b.Amount,
+				ActualQty:  XMLEscapeValue(b.ActualQty),
+				BilledQty:  XMLEscapeValue(b.BilledQty),
+			})
+		}
 		escapedInv = append(escapedInv, xmlInv{
 			StockItemName:    XMLEscapeValue(inv.StockItemName),
 			IsDeemedPositive: inv.IsDeemedPositive,
@@ -1083,6 +1204,7 @@ func buildVoucherActionXML(company, action, masterID, voucherType, date, voucher
 			Amount:           inv.Amount,
 			GodownName:       XMLEscapeValue(inv.GodownName),
 			BatchName:        XMLEscapeValue(inv.BatchName),
+			BatchAllocations: batches,
 		})
 	}
 
@@ -1091,21 +1213,60 @@ func buildVoucherActionXML(company, action, masterID, voucherType, date, voucher
 		objView = "Invoice Voucher View"
 	}
 
-	return executeTemplate("createVoucher", createVoucherTemplate, map[string]any{
-		"Company":          XMLEscapeValue(company),
-		"Action":           XMLEscapeAttr(action),
-		"MasterID":         XMLEscapeValue(SanitizeTDLString(masterID)),
+	return map[string]any{
+		"Action":           XMLEscapeAttr(spec.Action),
+		"MasterID":         XMLEscapeValue(SanitizeTDLString(spec.MasterID)),
 		"VoucherTypeAttr":  XMLEscapeAttr(cleanType),
 		"VoucherType":      XMLEscapeValue(cleanType),
 		"ObjView":          objView,
 		"Date":             cleanDate,
-		"VoucherNumber":    XMLEscapeValue(voucherNumber),
-		"Reference":        XMLEscapeValue(reference),
-		"PartyLedger":      XMLEscapeValue(partyLedger),
-		"Narration":        XMLEscapeValue(narration),
-		"IsCancelled":      isCancelled,
+		"VoucherNumber":    XMLEscapeValue(spec.VoucherNumber),
+		"Reference":        XMLEscapeValue(spec.Reference),
+		"PartyLedger":      XMLEscapeValue(spec.PartyLedger),
+		"Narration":        XMLEscapeValue(spec.Narration),
+		"IsCancelled":      spec.IsCancelled,
 		"Entries":          escapedEntries,
 		"InventoryEntries": escapedInv,
+	}, nil
+}
+
+func buildVoucherActionXML(company, action, masterID, voucherType, date, voucherNumber, reference, partyLedger, narration string, isCancelled bool, entries []VoucherEntryInput, inventoryEntries []InventoryEntryInput) (string, error) {
+	data, err := buildVoucherTemplateData(VoucherActionSpec{
+		Action:           action,
+		MasterID:         masterID,
+		VoucherType:      voucherType,
+		Date:             date,
+		VoucherNumber:    voucherNumber,
+		Reference:        reference,
+		PartyLedger:      partyLedger,
+		Narration:        narration,
+		IsCancelled:      isCancelled,
+		Entries:          entries,
+		InventoryEntries: inventoryEntries,
+	})
+	if err != nil {
+		return "", err
+	}
+	data["Company"] = XMLEscapeValue(company)
+	return executeTemplate("createVoucher", createVoucherTemplate, data)
+}
+
+// BuildBatchVouchersXML generates a single Import Data XML envelope containing multiple TALLYMESSAGE voucher blocks.
+func BuildBatchVouchersXML(company string, specs []VoucherActionSpec) (string, error) {
+	if len(specs) == 0 {
+		return "", fmt.Errorf("at least one voucher is required for batch XML")
+	}
+	vouchersData := make([]map[string]any, 0, len(specs))
+	for i, s := range specs {
+		d, err := buildVoucherTemplateData(s)
+		if err != nil {
+			return "", fmt.Errorf("voucher[%d]: %w", i, err)
+		}
+		vouchersData = append(vouchersData, d)
+	}
+	return executeTemplate("batchVouchers", batchVouchersTemplate, map[string]any{
+		"Company":  XMLEscapeValue(company),
+		"Vouchers": vouchersData,
 	})
 }
 

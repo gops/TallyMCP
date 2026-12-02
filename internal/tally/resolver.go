@@ -270,6 +270,89 @@ func (c *Client) ResolveLedgerName(ctx context.Context, company, input string) (
 	}
 }
 
+// ResolveStockItemName resolves a user-supplied stock item name against Tally's stock item list.
+// If the company has no stock items (e.g. accounts-only or minimal mock), it returns the trimmed input unchanged.
+func (c *Client) ResolveStockItemName(ctx context.Context, company, input string) (resolved string, correctedFrom string, err error) {
+	trimmed := strings.TrimSpace(input)
+	if trimmed == "" {
+		return "", "", fmt.Errorf("stock_item_name cannot be empty")
+	}
+
+	items, listErr := c.ListStockItemsForCompany(ctx, company, "")
+	if listErr != nil || len(items) == 0 {
+		return trimmed, "", nil
+	}
+
+	// 1. Exact match
+	for _, it := range items {
+		if strings.TrimSpace(it.Name) == trimmed {
+			return it.Name, "", nil
+		}
+	}
+
+	// 2. Case-insensitive exact match
+	for _, it := range items {
+		if strings.EqualFold(strings.TrimSpace(it.Name), trimmed) {
+			return it.Name, trimmed, nil
+		}
+	}
+
+	// 3. Normalized alphanumeric match
+	normInput := normalizeAlphaNum(trimmed)
+	if normInput != "" {
+		var normMatches []StockItemModel
+		for _, it := range items {
+			if normalizeAlphaNum(it.Name) == normInput {
+				normMatches = append(normMatches, it)
+			}
+		}
+		if len(normMatches) == 1 {
+			return normMatches[0].Name, trimmed, nil
+		}
+	}
+
+	// 4. Unambiguous substring match
+	lowerInput := strings.ToLower(trimmed)
+	var subMatches []StockItemModel
+	for _, it := range items {
+		if strings.Contains(strings.ToLower(it.Name), lowerInput) {
+			subMatches = append(subMatches, it)
+		}
+	}
+	if len(subMatches) == 1 {
+		return subMatches[0].Name, trimmed, nil
+	}
+
+	// 5. Fuzzy suggestions
+	type scoredItem struct {
+		name  string
+		score int
+	}
+	var scored []scoredItem
+	for _, it := range items {
+		lowerName := strings.ToLower(it.Name)
+		dist := levenshteinDistance(lowerInput, lowerName)
+		maxLen := max(len(lowerInput), len(lowerName))
+		if strings.Contains(lowerName, lowerInput) || dist <= max(3, maxLen/2) {
+			scored = append(scored, scoredItem{name: it.Name, score: dist})
+		}
+	}
+	sort.Slice(scored, func(i, j int) bool {
+		if scored[i].score != scored[j].score {
+			return scored[i].score < scored[j].score
+		}
+		return scored[i].name < scored[j].name
+	})
+	var candidates []string
+	for i := 0; i < len(scored) && i < 5; i++ {
+		candidates = append(candidates, scored[i].name)
+	}
+	if len(candidates) > 0 {
+		return "", "", fmt.Errorf("stock item %q not found in Tally; did you mean: %s", trimmed, strings.Join(candidates, ", "))
+	}
+	return "", "", fmt.Errorf("stock item %q not found in Tally", trimmed)
+}
+
 func formatLedgerCandidate(l LedgerItem) string {
 	if l.Parent != "" {
 		return fmt.Sprintf("%s [%s: %.2f]", l.Name, l.Parent, round2(l.ClosingBalance))
