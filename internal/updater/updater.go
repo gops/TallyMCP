@@ -8,13 +8,32 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 )
+
+var (
+	lastUpdatedExeMu   sync.Mutex
+	lastUpdatedExePath string
+)
+
+func setLastUpdatedExePath(p string) {
+	lastUpdatedExeMu.Lock()
+	lastUpdatedExePath = p
+	lastUpdatedExeMu.Unlock()
+}
+
+func getLastUpdatedExePath() string {
+	lastUpdatedExeMu.Lock()
+	defer lastUpdatedExeMu.Unlock()
+	return lastUpdatedExePath
+}
 
 // CheckForUpdate checks if a newer version exists in GitHub Releases.
 func CheckForUpdate(ctx context.Context, currentVersion, repo string) (*UpdateInfo, error) {
@@ -155,14 +174,19 @@ func ApplyUpdate(ctx context.Context, info *UpdateInfo, progressFn func(download
 	}
 
 	// Step 3: Safe Binary Swap
-	// Move any pre-existing .old binary to Trash, then rename current running executable to .old
+	// Move any pre-existing .old binary to Trash (with retry and direct-remove fallback
+	// if the OS Recycle Bin is unavailable, e.g., on UNC/network shares), then rename
+	// the current running executable to .old.
 	oldExePath := filepath.Join(exeDir, exeName+".old")
 	if fi, lerr := os.Lstat(oldExePath); lerr == nil {
 		if fi.IsDir() || !fi.Mode().IsRegular() || fi.Mode()&os.ModeSymlink != 0 || !IsValidBinary(oldExePath) {
 			return fmt.Errorf("refusing to replace unexpected entry at %s", oldExePath)
 		}
-		if err := MoveToTrash(oldExePath); err != nil {
-			return fmt.Errorf("moving existing old binary %s to trash: %w", oldExePath, err)
+		if err := MoveToTrashWithRetry(oldExePath); err != nil {
+			log.Printf("[WARN] Moving previous backup binary %s to trash failed (%v); falling back to direct removal", oldExePath, err)
+			if rmErr := os.Remove(oldExePath); rmErr != nil && !os.IsNotExist(rmErr) {
+				return fmt.Errorf("removing existing old binary %s after trash failure (%v): %w", oldExePath, err, rmErr)
+			}
 		}
 	}
 
@@ -177,6 +201,7 @@ func ApplyUpdate(ctx context.Context, info *UpdateInfo, progressFn func(download
 		return fmt.Errorf("installing new executable to %s (rolled back): %w", exePath, err)
 	}
 
+	setLastUpdatedExePath(exePath)
 	return nil
 }
 

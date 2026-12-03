@@ -21,17 +21,40 @@ import (
 	"tally-mcp/internal/auth"
 	"tally-mcp/internal/config"
 	"tally-mcp/internal/tally"
+	"tally-mcp/internal/updater"
 )
 
 // Server coordinates the MCP server, tools, and transports.
 type Server struct {
-	cfg         *config.Config
-	tallyClient *tally.Client
-	mcpServer   *server.MCPServer
-	handlers    *ToolHandlers
-	version     string
-	activePort  int
-	mu          sync.Mutex
+	cfg             *config.Config
+	tallyClient     *tally.Client
+	mcpServer       *server.MCPServer
+	handlers        *ToolHandlers
+	version         string
+	activePort      int
+	updaterStatusFn func() updater.AutoStatus
+	mu              sync.Mutex
+}
+
+// SetUpdaterStatusProvider wires live auto-updater status into MCP tools, resources, and /health.
+func (s *Server) SetUpdaterStatusProvider(fn func() updater.AutoStatus) {
+	s.mu.Lock()
+	s.updaterStatusFn = fn
+	s.mu.Unlock()
+	if s.handlers != nil {
+		s.handlers.SetUpdaterStatusProvider(fn)
+	}
+}
+
+func (s *Server) getUpdaterStatus() *updater.AutoStatus {
+	s.mu.Lock()
+	fn := s.updaterStatusFn
+	s.mu.Unlock()
+	if fn == nil {
+		return nil
+	}
+	st := fn()
+	return &st
 }
 
 // ActivePort returns the currently bound network port.
@@ -480,20 +503,21 @@ func (s *Server) registerTools() {
 
 		s.mcpServer.AddTool(
 			mcp.NewTool("tally_delete_ledger",
-				mcp.WithDescription("Safely delete a ledger ONLY after verifying 0 opening/closing balance and 0 vouchers across the company book period. Supports dry_run."),
+				mcp.WithDescription("Safely delete a ledger ONLY after verifying 0 opening/closing balance and 0 vouchers across the company book period. Defaults to dry_run=true; pass dry_run=false to delete."),
 				mcp.WithReadOnlyHintAnnotation(false),
 				mcp.WithDestructiveHintAnnotation(true),
 				mcp.WithIdempotentHintAnnotation(false),
 				mcp.WithString("company", mcp.Description("Target company")),
 				mcp.WithString("name", mcp.Required(), mcp.Description("Ledger name to delete")),
-				mcp.WithBoolean("dry_run", mcp.Description("Verify emptiness and preview without deleting (default false)")),
+				mcp.WithBoolean("dry_run", mcp.Description("Verify emptiness and preview without deleting (default true; pass false to delete)")),
+				mcp.WithBoolean("preview", mcp.Description("Alias for dry_run")),
 			),
 			s.handlers.HandleDeleteLedger,
 		)
 
 		s.mcpServer.AddTool(
 			mcp.NewTool("tally_merge_ledgers",
-				mcp.WithDescription("Safely merge source_ledger into target_ledger: verifies GSTINs, migrates all vouchers & opening balances/bills, verifies target closing balance, then deletes source_ledger. Supports dry_run."),
+				mcp.WithDescription("Safely merge source_ledger into target_ledger: verifies GSTINs, migrates all vouchers & opening balances/bills, verifies target closing balance, then deletes source_ledger. Defaults to dry_run=true; pass dry_run=false to execute."),
 				mcp.WithReadOnlyHintAnnotation(false),
 				mcp.WithDestructiveHintAnnotation(true),
 				mcp.WithIdempotentHintAnnotation(false),
@@ -501,7 +525,8 @@ func (s *Server) registerTools() {
 				mcp.WithString("source_ledger", mcp.Required(), mcp.Description("Duplicate/source ledger name to merge and remove")),
 				mcp.WithString("target_ledger", mcp.Required(), mcp.Description("Surviving/target ledger name")),
 				mcp.WithBoolean("require_same_gstin", mcp.Description("Require identical non-empty GSTINs on both ledgers (default true; pass false only for verified missing-GSTIN typos)")),
-				mcp.WithBoolean("dry_run", mcp.Description("Preview merge plan without modifying Tally (default false)")),
+				mcp.WithBoolean("dry_run", mcp.Description("Preview merge plan without modifying Tally (default true; pass false to execute)")),
+				mcp.WithBoolean("preview", mcp.Description("Alias for dry_run")),
 			),
 			s.handlers.HandleMergeLedgers,
 		)
@@ -573,13 +598,14 @@ func (s *Server) registerTools() {
 		// 15d. tally_delete_voucher
 		s.mcpServer.AddTool(
 			mcp.NewTool("tally_delete_voucher",
-				mcp.WithDescription("Delete a single voucher by master_id (supports dry_run=true to inspect full voucher details first)."),
+				mcp.WithDescription("Delete a single voucher by master_id. Defaults to dry_run=true to inspect full voucher details first; pass dry_run=false to delete."),
 				mcp.WithReadOnlyHintAnnotation(false),
 				mcp.WithDestructiveHintAnnotation(true),
 				mcp.WithIdempotentHintAnnotation(false),
 				mcp.WithString("company", mcp.Description("Target company")),
 				mcp.WithString("master_id", mcp.Required(), mcp.Description("Tally internal MasterID of the voucher to delete")),
-				mcp.WithBoolean("dry_run", mcp.Description("Preview full voucher details without deleting (default false)")),
+				mcp.WithBoolean("dry_run", mcp.Description("Preview full voucher details without deleting (default true; pass false to delete)")),
+				mcp.WithBoolean("preview", mcp.Description("Alias for dry_run")),
 			),
 			s.handlers.HandleDeleteVoucher,
 		)
@@ -587,7 +613,7 @@ func (s *Server) registerTools() {
 		// 15e. tally_alter_voucher
 		s.mcpServer.AddTool(
 			mcp.NewTool("tally_alter_voucher",
-				mcp.WithDescription("Alter an existing Tally voucher (narration, date, party, or entries). Defaults to preview=true; pass preview=false to apply."),
+				mcp.WithDescription("Alter an existing Tally voucher by master_id or voucher_number+type+date (narration, date, party, or entries). Defaults to preview=true; pass preview=false to apply. For ledger reclassification or bill allocations by master_id, prefer tally_update_voucher."),
 				mcp.WithReadOnlyHintAnnotation(false),
 				mcp.WithDestructiveHintAnnotation(false),
 				mcp.WithIdempotentHintAnnotation(true),
@@ -830,24 +856,30 @@ func (s *Server) RunStdio(ctx context.Context) error {
 		authMiddleware := auth.NewMiddleware(s.cfg.Auth)
 		pdfDir := filepath.Join(os.TempDir(), "tally-mcp-pdf")
 		_ = os.MkdirAll(pdfDir, 0755)
-		PruneTempPDFs(pdfDir, 24*time.Hour)
+		startPeriodicPDFPruner(ctx, pdfDir, 24*time.Hour, time.Hour)
 		mux.Handle("/files/", authMiddleware.Wrap(http.StripPrefix("/files/", noDirListingFileServer(pdfDir))))
 
 		mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			resp := map[string]any{
 				"status":    "ok",
+				"version":   s.version,
 				"transport": "stdio+http-files",
 				"port":      activePort,
 				"endpoints": map[string]string{
 					"files":  "/files",
 					"health": "/health",
 				},
-			})
+			}
+			if upd := s.getUpdaterStatus(); upd != nil {
+				resp["auto_update"] = upd
+			}
+			_ = json.NewEncoder(w).Encode(resp)
 		})
 
 		httpServer := &http.Server{
-			Handler: mux,
+			Handler:           mux,
+			ReadHeaderTimeout: 10 * time.Second,
 		}
 
 		go func() {
@@ -910,7 +942,7 @@ func (s *Server) RunSSEWithListener(ctx context.Context, listener net.Listener) 
 	// PDF file downloads endpoint (/files/) - directory listing disabled
 	pdfDir := filepath.Join(os.TempDir(), "tally-mcp-pdf")
 	_ = os.MkdirAll(pdfDir, 0755)
-	PruneTempPDFs(pdfDir, 24*time.Hour)
+	startPeriodicPDFPruner(ctx, pdfDir, 24*time.Hour, time.Hour)
 	fileServer := http.StripPrefix("/files/", noDirListingFileServer(pdfDir))
 	mux.Handle("/files/", authMiddleware.Wrap(fileServer))
 
@@ -918,7 +950,7 @@ func (s *Server) RunSSEWithListener(ctx context.Context, listener net.Listener) 
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		qLen, qCap := s.tallyClient.QueueStats()
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		resp := map[string]any{
 			"status":     "ok",
 			"version":    s.version,
 			"transport":  "streamable-http,sse",
@@ -937,7 +969,11 @@ func (s *Server) RunSSEWithListener(ctx context.Context, listener net.Listener) 
 			"queue_capacity": qCap,
 			"auth":           s.cfg.Auth.Enabled,
 			"timestamp":      time.Now().Format(time.RFC3339),
-		})
+		}
+		if upd := s.getUpdaterStatus(); upd != nil {
+			resp["auto_update"] = upd
+		}
+		_ = json.NewEncoder(w).Encode(resp)
 	})
 
 	// Web status / info page
@@ -1026,7 +1062,8 @@ func (s *Server) RunSSEWithListener(ctx context.Context, listener net.Listener) 
 	})
 
 	httpServer := &http.Server{
-		Handler: mux,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
 	}
 
 	// Server shutdown channel
@@ -1094,6 +1131,26 @@ func noDirListingFileServer(dir string) http.Handler {
 		}
 		fs.ServeHTTP(w, r)
 	})
+}
+
+// startPeriodicPDFPruner prunes expired temp PDFs immediately and repeats on interval until ctx is done.
+func startPeriodicPDFPruner(ctx context.Context, dir string, maxAge, interval time.Duration) {
+	PruneTempPDFs(dir, maxAge)
+	if interval <= 0 {
+		return
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				PruneTempPDFs(dir, maxAge)
+			}
+		}
+	}()
 }
 
 // PruneTempPDFs removes PDF files in dir older than maxAge.

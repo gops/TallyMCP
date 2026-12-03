@@ -3,6 +3,8 @@ package updater_test
 import (
 	"archive/zip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -44,18 +46,38 @@ func TestIsNewerVersion(t *testing.T) {
 
 func TestSelectMatchingAsset(t *testing.T) {
 	assets := []updater.GitHubAsset{
+		{Name: "checksums.txt"},
 		{Name: "tally-mcp-windows-amd64.zip"},
 		{Name: "tally-mcp-windows-amd64.exe"},
 		{Name: "tally-mcp-windows-arm64.zip"},
 		{Name: "tally-mcp-windows-arm64.exe"},
 	}
 
-	asset, err := updater.SelectMatchingAsset(assets)
+	winAsset, err := updater.SelectMatchingAssetForPlatform(assets, "windows", "amd64")
 	if err != nil {
-		t.Fatalf("failed to select matching asset: %v", err)
+		t.Fatalf("failed to select windows/amd64 asset: %v", err)
 	}
-	if asset == nil || asset.Name == "" {
-		t.Fatalf("expected valid asset returned")
+	if !strings.Contains(winAsset.Name, "windows") || !strings.Contains(winAsset.Name, "amd64") {
+		t.Fatalf("unexpected windows/amd64 asset: %s", winAsset.Name)
+	}
+
+	armAsset, err := updater.SelectMatchingAssetForPlatform(assets, "windows", "arm64")
+	if err != nil {
+		t.Fatalf("failed to select windows/arm64 asset: %v", err)
+	}
+	if !strings.Contains(armAsset.Name, "arm64") {
+		t.Fatalf("unexpected windows/arm64 asset: %s", armAsset.Name)
+	}
+
+	// Non-Windows platforms must NOT fall through to Windows .exe/.zip assets
+	if linuxAsset, err := updater.SelectMatchingAssetForPlatform(assets, "linux", "amd64"); err == nil {
+		t.Fatalf("expected error on linux/amd64 with Windows-only assets, got %+v", linuxAsset)
+	}
+
+	mixedAssets := append(assets, updater.GitHubAsset{Name: "tally-mcp-linux-amd64.tar.gz"})
+	linuxAsset, err := updater.SelectMatchingAssetForPlatform(mixedAssets, "linux", "amd64")
+	if err != nil || linuxAsset.Name != "tally-mcp-linux-amd64.tar.gz" {
+		t.Fatalf("expected linux asset, got %+v err=%v", linuxAsset, err)
 	}
 }
 
@@ -316,5 +338,90 @@ func TestCleanupOldBinary_RefusesSymlinkAndNonBinaryOld(t *testing.T) {
 	}
 	if _, err := os.Lstat(realTarget); err != nil {
 		t.Errorf("expected symlink target %s NOT to be touched: %v", realTarget, err)
+	}
+}
+
+func TestAutoUpdater_StatusSnapshot(t *testing.T) {
+	var failReq atomic.Bool
+	failReq.Store(true)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failReq.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(updater.GitHubRelease{
+			TagName: "v1.2.0",
+			Assets: []updater.GitHubAsset{
+				{Name: "tally-mcp-windows-amd64.exe", BrowserDownloadURL: "https://example.com/win.exe"},
+				{Name: "tally-mcp-linux-amd64.tar.gz", BrowserDownloadURL: "https://example.com/linux.tar.gz"},
+				{Name: "tally-mcp-darwin-arm64.tar.gz", BrowserDownloadURL: "https://example.com/darwin.tar.gz"},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	au := updater.NewAutoUpdater(updater.AutoConfig{
+		CurrentVersion: "v1.1.0",
+		Repo:           "gops/TallyMCP",
+		APIBaseURL:     srv.URL,
+		Interval:       5 * time.Minute,
+		AutoApply:      false,
+		Logf:           func(string, ...any) {},
+	})
+
+	au.CheckOnce(context.Background())
+	st := au.Status()
+	if st.CurrentVersion != "v1.1.0" || st.AutoApply || st.CheckIntervalSeconds != 300 {
+		t.Fatalf("unexpected initial status: %+v", st)
+	}
+	if st.LastCheckedAt.IsZero() || st.LastError == "" {
+		t.Fatalf("expected last_checked_at and last_error after 503, got %+v", st)
+	}
+
+	failReq.Store(false)
+	au.CheckOnce(context.Background())
+	st = au.Status()
+	if st.LastError != "" {
+		t.Errorf("expected last_error cleared after recovery, got %q", st.LastError)
+	}
+	if st.LatestVersion != "v1.2.0" || !st.UpdateAvailable {
+		t.Errorf("expected latest_version=v1.2.0 and update_available=true, got %+v", st)
+	}
+}
+
+func TestVerifyFileChecksum(t *testing.T) {
+	tmpDir := t.TempDir()
+	binPath := filepath.Join(tmpDir, "tally-mcp-windows-amd64.exe")
+	payload := []byte("MZ-checksum-test-payload")
+	if err := os.WriteFile(binPath, payload, 0644); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(payload)
+	goodHash := hex.EncodeToString(sum[:])
+
+	var checksumBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(checksumBody))
+	}))
+	defer srv.Close()
+
+	// Matching checksum must pass
+	checksumBody = goodHash + "  tally-mcp-windows-amd64.exe\n"
+	if err := updater.VerifyFileChecksum(context.Background(), binPath, "tally-mcp-windows-amd64.exe", srv.URL); err != nil {
+		t.Fatalf("expected valid checksum to pass, got: %v", err)
+	}
+
+	// Bad checksum must fail
+	checksumBody = "0000000000000000000000000000000000000000000000000000000000000000  tally-mcp-windows-amd64.exe\n"
+	if err := updater.VerifyFileChecksum(context.Background(), binPath, "tally-mcp-windows-amd64.exe", srv.URL); err == nil {
+		t.Fatalf("expected checksum mismatch error")
+	}
+
+	// Missing entry must fail
+	checksumBody = "0000000000000000000000000000000000000000000000000000000000000000  other-file.exe\n"
+	if err := updater.VerifyFileChecksum(context.Background(), binPath, "tally-mcp-windows-amd64.exe", srv.URL); err == nil {
+		t.Fatalf("expected missing checksum entry error")
 	}
 }

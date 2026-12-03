@@ -125,3 +125,48 @@ func TestConfigZeroValuesAndSecurityFlags(t *testing.T) {
 		t.Errorf("expected Auth.DisableQueryToken=true")
 	}
 }
+
+func TestWriteDefaultConfigMatchesDefaultsAndNewEnvOverrides(t *testing.T) {
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+	if err := config.WriteDefaultConfigFile(configPath); err != nil {
+		t.Fatalf("WriteDefaultConfigFile failed: %v", err)
+	}
+
+	cfg, _, err := config.Load(configPath)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	def := config.DefaultConfig()
+	if cfg.Tally.CacheTTLSeconds != def.Tally.CacheTTLSeconds {
+		t.Errorf("WriteDefaultConfigFile cache_ttl_seconds=%d, want DefaultConfig %d", cfg.Tally.CacheTTLSeconds, def.Tally.CacheTTLSeconds)
+	}
+	if !cfg.Updater.AutoApply || cfg.Updater.CheckIntervalSeconds != 300 {
+		t.Errorf("expected auto_apply=true and check_interval_seconds=300, got %+v", cfg.Updater)
+	}
+	if !cfg.Relay.Enabled || cfg.Relay.AllowWrites {
+		t.Errorf("expected relay enabled=true allow_writes=false, got %+v", cfg.Relay)
+	}
+
+	t.Setenv("TALLY_LOCKED_BEFORE_DATE", "2026-03-31")
+	t.Setenv("TALLY_AUDIT_LOG_FILE", filepath.Join(tmpDir, "audit.jsonl"))
+	t.Setenv("TALLY_STRICT_ACCOUNTING_RULES", "true")
+	t.Setenv("TALLY_UPDATER_EXPOSE_MCP_TOOLS", "true")
+
+	cfg2, _, err := config.Load(configPath)
+	if err != nil {
+		t.Fatalf("Load with env overrides failed: %v", err)
+	}
+	if cfg2.Tally.LockedBeforeDate != "2026-03-31" {
+		t.Errorf("expected LockedBeforeDate=2026-03-31, got %q", cfg2.Tally.LockedBeforeDate)
+	}
+	if cfg2.Tally.AuditLogFile != filepath.Join(tmpDir, "audit.jsonl") {
+		t.Errorf("unexpected AuditLogFile: %q", cfg2.Tally.AuditLogFile)
+	}
+	if !cfg2.Tally.StrictAccountingRules {
+		t.Errorf("expected StrictAccountingRules=true")
+	}
+	if !cfg2.Updater.ExposeMCPTools {
+		t.Errorf("expected ExposeMCPTools=true")
+	}
+}

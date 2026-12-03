@@ -106,37 +106,59 @@ func fetchLatestReleaseWithETag(ctx context.Context, apiBaseURL, repo, etag stri
 
 // SelectMatchingAsset selects the release asset best matching the current operating system and CPU architecture.
 func SelectMatchingAsset(assets []GitHubAsset) (*GitHubAsset, error) {
-	goos := runtime.GOOS
-	goarch := runtime.GOARCH
+	return SelectMatchingAssetForPlatform(assets, runtime.GOOS, runtime.GOARCH)
+}
+
+// SelectMatchingAssetForPlatform selects the release asset best matching the given OS and architecture.
+func SelectMatchingAssetForPlatform(assets []GitHubAsset, goos, goarch string) (*GitHubAsset, error) {
+	goos = strings.ToLower(strings.TrimSpace(goos))
+	goarch = strings.ToLower(strings.TrimSpace(goarch))
 
 	if goos != "windows" {
 		for _, asset := range assets {
 			name := strings.ToLower(asset.Name)
+			if strings.EqualFold(name, "checksums.txt") || strings.Contains(name, "windows") || strings.HasSuffix(name, ".exe") {
+				continue
+			}
 			if strings.Contains(name, goos) && strings.Contains(name, goarch) {
-				return &asset, nil
+				a := asset
+				return &a, nil
 			}
 		}
 		for _, asset := range assets {
 			name := strings.ToLower(asset.Name)
+			if strings.EqualFold(name, "checksums.txt") || strings.Contains(name, "windows") || strings.HasSuffix(name, ".exe") {
+				continue
+			}
 			if strings.Contains(name, goos) {
-				return &asset, nil
+				a := asset
+				return &a, nil
 			}
 		}
+		return nil, fmt.Errorf("no compatible asset found in release for OS=%s Arch=%s (checked %d assets)", goos, goarch, len(assets))
 	}
 
 	// Primary search: Windows asset matching cpu architecture (amd64 or arm64)
 	for _, asset := range assets {
 		name := strings.ToLower(asset.Name)
+		if strings.EqualFold(name, "checksums.txt") {
+			continue
+		}
 		if strings.Contains(name, "windows") && strings.Contains(name, goarch) {
-			return &asset, nil
+			a := asset
+			return &a, nil
 		}
 	}
 
 	// Secondary search: any windows asset or .exe
 	for _, asset := range assets {
 		name := strings.ToLower(asset.Name)
+		if strings.EqualFold(name, "checksums.txt") {
+			continue
+		}
 		if strings.Contains(name, "windows") || strings.HasSuffix(name, ".exe") {
-			return &asset, nil
+			a := asset
+			return &a, nil
 		}
 	}
 

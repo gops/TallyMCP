@@ -59,11 +59,15 @@ type RelayEnvelope struct {
 
 // Client maintains an authenticated, outbound-only WebSocket tunnel to 1erp.work.
 type Client struct {
-	credsPath   string
-	allowWrites bool
-	appVersion  string
-	pdfDir      string
-	dispatch    MCPDispatcher
+	credsPath         string
+	allowWrites       bool
+	appVersion        string
+	pdfDir            string
+	dispatch          MCPDispatcher
+	initialBackoff    time.Duration
+	maxBackoff        time.Duration
+	healthyResetAfter time.Duration
+	requestTimeout    time.Duration
 
 	mu        sync.RWMutex
 	state     RelayState
@@ -77,12 +81,16 @@ type Client struct {
 // NewClient creates a new 1erp.work relay client.
 func NewClient(credsPath string, allowWrites bool, appVersion string, dispatch MCPDispatcher) *Client {
 	return &Client{
-		credsPath:   ResolveCredentialsPath(credsPath),
-		allowWrites: allowWrites,
-		appVersion:  appVersion,
-		pdfDir:      filepath.Join(os.TempDir(), "tally-mcp-pdf"),
-		dispatch:    dispatch,
-		state:       StateDisconnected,
+		credsPath:         ResolveCredentialsPath(credsPath),
+		allowWrites:       allowWrites,
+		appVersion:        appVersion,
+		pdfDir:            filepath.Join(os.TempDir(), "tally-mcp-pdf"),
+		dispatch:          dispatch,
+		initialBackoff:    2 * time.Second,
+		maxBackoff:        60 * time.Second,
+		healthyResetAfter: 15 * time.Second,
+		requestTimeout:    180 * time.Second,
+		state:             StateDisconnected,
 	}
 }
 
@@ -132,8 +140,19 @@ func (c *Client) Run(ctx context.Context) error {
 		return err
 	}
 
-	backoff := 2 * time.Second
-	const maxBackoff = 60 * time.Second
+	initialBackoff := c.initialBackoff
+	if initialBackoff <= 0 {
+		initialBackoff = 2 * time.Second
+	}
+	maxBackoff := c.maxBackoff
+	if maxBackoff < initialBackoff {
+		maxBackoff = 60 * time.Second
+	}
+	healthyReset := c.healthyResetAfter
+	if healthyReset <= 0 {
+		healthyReset = 15 * time.Second
+	}
+	backoff := initialBackoff
 
 	for {
 		if ctx.Err() != nil {
@@ -149,13 +168,29 @@ func (c *Client) Run(ctx context.Context) error {
 		}
 		creds, err = RefreshIfNeeded(ctx, creds, c.credsPath)
 		if err != nil {
-			c.setState(StateAuthRequired, creds, err.Error())
-			log.Printf("[WARN] 1ERP Relay auth refresh failed: %v (run --1erp-login to re-authenticate)", err)
-			return err
+			if ctx.Err() != nil {
+				c.setState(StateDisconnected, creds, "")
+				return nil
+			}
+			if errors.Is(err, ErrAuthRevoked) {
+				c.setState(StateAuthRequired, creds, err.Error())
+				log.Printf("[WARN] 1ERP Relay auth permanently revoked: %v (run --1erp-login to re-authenticate)", err)
+				return err
+			}
+			// Transient network / 5xx error during refresh: back off and retry instead of exiting.
+			c.setState(StateDisconnected, creds, err.Error())
+			log.Printf("[WARN] 1ERP Relay token refresh failed transiently: %v. Retrying in %s...", err, backoff)
+			if !sleepBackoff(ctx, backoff) {
+				c.setState(StateDisconnected, creds, "")
+				return nil
+			}
+			backoff = nextBackoff(backoff, maxBackoff)
+			continue
 		}
 
 		c.setState(StateConnecting, creds, "")
-		connErr := c.connectAndServe(ctx, creds)
+		connStart := time.Now()
+		wasConnected, connErr := c.connectAndServe(ctx, creds)
 		if ctx.Err() != nil {
 			c.setState(StateDisconnected, creds, "")
 			return nil
@@ -166,36 +201,57 @@ func (c *Client) Run(ctx context.Context) error {
 			return connErr
 		}
 
+		if wasConnected && time.Since(connStart) >= healthyReset {
+			backoff = initialBackoff
+		}
+
 		if connErr != nil {
 			c.setState(StateDisconnected, creds, connErr.Error())
 			log.Printf("[WARN] 1ERP Relay disconnected: %v. Reconnecting in %s...", connErr, backoff)
 		}
 
-		jitter := time.Duration(rand.Int63n(int64(backoff / 4)))
-		select {
-		case <-time.After(backoff + jitter):
-		case <-ctx.Done():
+		if !sleepBackoff(ctx, backoff) {
 			c.setState(StateDisconnected, creds, "")
 			return nil
 		}
-		backoff *= 2
-		if backoff > maxBackoff {
-			backoff = maxBackoff
-		}
+		backoff = nextBackoff(backoff, maxBackoff)
 	}
 }
 
-func (c *Client) connectAndServe(ctx context.Context, creds *Credentials) error {
+func sleepBackoff(ctx context.Context, backoff time.Duration) bool {
+	var jitter time.Duration
+	if maxJitter := int64(backoff / 4); maxJitter > 0 {
+		jitter = time.Duration(rand.Int63n(maxJitter))
+	}
+	timer := time.NewTimer(backoff + jitter)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func nextBackoff(current, maxBackoff time.Duration) time.Duration {
+	next := current * 2
+	if next > maxBackoff {
+		return maxBackoff
+	}
+	return next
+}
+
+func (c *Client) connectAndServe(ctx context.Context, creds *Credentials) (bool, error) {
 	wsURL := creds.RelayWSURL
 	if wsURL == "" {
 		var err error
 		wsURL, err = DeriveRelayWSURL(creds.ServerURL)
 		if err != nil {
-			return err
+			return false, err
 		}
 	}
 	if _, err := ValidateWSURL(wsURL); err != nil {
-		return err
+		return false, err
 	}
 
 	headers := http.Header{}
@@ -205,7 +261,7 @@ func (c *Client) connectAndServe(ctx context.Context, creds *Credentials) error 
 
 	ws, err := DialWS(ctx, wsURL, headers)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer ws.Close()
 
@@ -219,7 +275,7 @@ func (c *Client) connectAndServe(ctx context.Context, creds *Credentials) error 
 	}
 	regBytes, _ := json.Marshal(reg)
 	if err := ws.WriteText(regBytes); err != nil {
-		return fmt.Errorf("sending registration frame: %w", err)
+		return false, fmt.Errorf("sending registration frame: %w", err)
 	}
 
 	c.setState(StateConnected, creds, "")
@@ -252,7 +308,7 @@ func (c *Client) connectAndServe(ctx context.Context, creds *Credentials) error 
 	for {
 		raw, err := ws.ReadMessage(ctx)
 		if err != nil {
-			return err
+			return true, err
 		}
 
 		var env RelayEnvelope
@@ -283,7 +339,11 @@ func (c *Client) handleMCPRequest(ctx context.Context, ws *WSConn, env RelayEnve
 		return
 	}
 
-	reqCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	timeout := c.requestTimeout
+	if timeout <= 0 {
+		timeout = 180 * time.Second
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	out := c.dispatch(reqCtx, env.Payload, c.allowWrites)

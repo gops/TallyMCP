@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -18,12 +19,32 @@ import (
 
 // ToolHandlers encapsulates dependencies for handling MCP tool calls.
 type ToolHandlers struct {
-	tallyClient   *tally.Client
-	appVersion    string
-	githubRepo    string
-	baseURL       string
-	defaultFormat string
-	readOnly      bool
+	tallyClient     *tally.Client
+	appVersion      string
+	githubRepo      string
+	baseURL         string
+	defaultFormat   string
+	readOnly        bool
+	mu              sync.RWMutex
+	updaterStatusFn func() updater.AutoStatus
+}
+
+// SetUpdaterStatusProvider registers a callback returning live auto-updater state.
+func (h *ToolHandlers) SetUpdaterStatusProvider(fn func() updater.AutoStatus) {
+	h.mu.Lock()
+	h.updaterStatusFn = fn
+	h.mu.Unlock()
+}
+
+func (h *ToolHandlers) getUpdaterStatus() *updater.AutoStatus {
+	h.mu.RLock()
+	fn := h.updaterStatusFn
+	h.mu.RUnlock()
+	if fn == nil {
+		return nil
+	}
+	st := fn()
+	return &st
 }
 
 // SetReadOnly configures whether mutating MCP operations are blocked.
@@ -356,6 +377,7 @@ func (h *ToolHandlers) HandleTallyStatus(ctx context.Context, req mcp.CallToolRe
 		qLen, qCap := h.tallyClient.QueueStats()
 		detectedExe, _ := h.tallyClient.FindExecutable("")
 		resp := map[string]any{
+			"server_version":    h.appVersion,
 			"connected":         false,
 			"tally_url":         h.tallyClient.BaseURL(),
 			"queue_length":      qLen,
@@ -365,6 +387,9 @@ func (h *ToolHandlers) HandleTallyStatus(ctx context.Context, req mcp.CallToolRe
 			"can_start":         detectedExe != "",
 			"hint":              "Tally ERP 9 / TallyPrime is not running. Use the 'tally_start' MCP tool to launch it, or set auto_start: true in config.yaml.",
 		}
+		if upd := h.getUpdaterStatus(); upd != nil {
+			resp["auto_update"] = upd
+		}
 		outStr, formatErr := h.formatOutput(resp, req.GetString("format", ""))
 		if formatErr != nil {
 			return mcp.NewToolResultError(formatErr.Error()), nil
@@ -372,7 +397,23 @@ func (h *ToolHandlers) HandleTallyStatus(ctx context.Context, req mcp.CallToolRe
 		return mcp.NewToolResultText(outStr), nil
 	}
 
-	outStr, formatErr := h.formatOutput(status, req.GetString("format", ""))
+	resp := map[string]any{
+		"server_version":  h.appVersion,
+		"connected":       status.Connected,
+		"tally_url":       status.TallyURL,
+		"companies_count": status.CompaniesCount,
+		"companies":       status.Companies,
+		"queue_length":    status.QueueLength,
+		"queue_capacity":  status.QueueCapacity,
+	}
+	if status.TargetCompany != "" {
+		resp["target_company"] = status.TargetCompany
+	}
+	if upd := h.getUpdaterStatus(); upd != nil {
+		resp["auto_update"] = upd
+	}
+
+	outStr, formatErr := h.formatOutput(resp, req.GetString("format", ""))
 	if formatErr != nil {
 		return mcp.NewToolResultError(formatErr.Error()), nil
 	}
@@ -1473,8 +1514,9 @@ func (h *ToolHandlers) HandleUpdateLedger(ctx context.Context, req mcp.CallToolR
 }
 
 // HandleDeleteLedger deletes an unused ledger after verifying 0 balances and 0 vouchers.
+// Defaults to dry_run=true for safety; pass dry_run=false (or preview=false) to delete.
 func (h *ToolHandlers) HandleDeleteLedger(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	dryRun := parseDryRun(req, false)
+	dryRun := parseDryRun(req, true)
 	if !dryRun && h.isReadOnly(ctx) {
 		return mcp.NewToolResultError("Operation blocked: TallyMCP is running in read-only mode (tally_delete_ledger is disabled)."), nil
 	}
@@ -1499,8 +1541,9 @@ func (h *ToolHandlers) HandleDeleteLedger(ctx context.Context, req mcp.CallToolR
 }
 
 // HandleMergeLedgers safely migrates vouchers and opening balances from source_ledger into target_ledger and deletes source_ledger.
+// Defaults to dry_run=true for safety; pass dry_run=false (or preview=false) to execute the merge.
 func (h *ToolHandlers) HandleMergeLedgers(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	dryRun := parseDryRun(req, false)
+	dryRun := parseDryRun(req, true)
 	if !dryRun && h.isReadOnly(ctx) {
 		return mcp.NewToolResultError("Operation blocked: TallyMCP is running in read-only mode (tally_merge_ledgers is disabled)."), nil
 	}
@@ -1716,9 +1759,10 @@ func (h *ToolHandlers) HandleUpdateVoucher(ctx context.Context, req mcp.CallTool
 	return mcp.NewToolResultText(outStr), nil
 }
 
-// HandleDeleteVoucher deletes a single voucher by master_id (supports dry_run=true).
+// HandleDeleteVoucher deletes a single voucher by master_id.
+// Defaults to dry_run=true for safety; pass dry_run=false (or preview=false) to delete.
 func (h *ToolHandlers) HandleDeleteVoucher(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	dryRun := parseDryRun(req, false)
+	dryRun := parseDryRun(req, true)
 	if !dryRun && h.isReadOnly(ctx) {
 		return mcp.NewToolResultError("Operation blocked: TallyMCP is running in read-only mode (tally_delete_voucher is disabled)."), nil
 	}
@@ -1924,6 +1968,9 @@ func (h *ToolHandlers) HandleCheckUpdate(ctx context.Context, req mcp.CallToolRe
 
 // HandleApplyUpdate downloads and installs the latest version from GitHub.
 func (h *ToolHandlers) HandleApplyUpdate(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	if h.isReadOnly(ctx) {
+		return mcp.NewToolResultError("Operation blocked: TallyMCP is running in read-only mode (system_apply_update is disabled)."), nil
+	}
 	info, err := updater.CheckForUpdate(ctx, h.appVersion, h.githubRepo)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("Checking for updates: %v", err)), nil
@@ -1948,6 +1995,7 @@ func (h *ToolHandlers) HandleResourceStatus(ctx context.Context, req mcp.ReadRes
 		qLen, qCap := h.tallyClient.QueueStats()
 		detectedExe, _ := h.tallyClient.FindExecutable("")
 		resp := map[string]any{
+			"server_version":    h.appVersion,
 			"connected":         false,
 			"tally_url":         h.tallyClient.BaseURL(),
 			"queue_length":      qLen,
@@ -1956,6 +2004,9 @@ func (h *ToolHandlers) HandleResourceStatus(ctx context.Context, req mcp.ReadRes
 			"detected_exe_path": detectedExe,
 			"can_start":         detectedExe != "",
 			"hint":              "Tally ERP 9 / TallyPrime is not running. Use the 'tally_start' MCP tool to launch it.",
+		}
+		if upd := h.getUpdaterStatus(); upd != nil {
+			resp["auto_update"] = upd
 		}
 		outStr, _ := h.formatOutput(resp, "")
 		return []mcp.ResourceContents{
@@ -1967,7 +2018,23 @@ func (h *ToolHandlers) HandleResourceStatus(ctx context.Context, req mcp.ReadRes
 		}, nil
 	}
 
-	outStr, _ := h.formatOutput(status, "")
+	resp := map[string]any{
+		"server_version":  h.appVersion,
+		"connected":       status.Connected,
+		"tally_url":       status.TallyURL,
+		"companies_count": status.CompaniesCount,
+		"companies":       status.Companies,
+		"queue_length":    status.QueueLength,
+		"queue_capacity":  status.QueueCapacity,
+	}
+	if status.TargetCompany != "" {
+		resp["target_company"] = status.TargetCompany
+	}
+	if upd := h.getUpdaterStatus(); upd != nil {
+		resp["auto_update"] = upd
+	}
+
+	outStr, _ := h.formatOutput(resp, "")
 	return []mcp.ResourceContents{
 		mcp.TextResourceContents{
 			URI:      req.Params.URI,
@@ -2004,14 +2071,18 @@ func (h *ToolHandlers) HandleResourceCompanies(ctx context.Context, req mcp.Read
 	}, nil
 }
 
-// HandleResourceContext returns a single-read context snapshot (connectivity, active company, companies, current FY dates, today, read_only).
+// HandleResourceContext returns a single-read context snapshot (connectivity, active company, companies, current FY dates, today, read_only, server_version, auto_update).
 func (h *ToolHandlers) HandleResourceContext(ctx context.Context, req mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
 	now := time.Now()
 	payload := map[string]any{
+		"server_version":   h.appVersion,
 		"today":            now.Format("20060102"),
 		"current_fy_start": tally.CurrentFinancialYearStart(now),
 		"current_fy_end":   tally.CurrentFinancialYearEnd(now),
 		"read_only":        h.readOnly,
+	}
+	if upd := h.getUpdaterStatus(); upd != nil {
+		payload["auto_update"] = upd
 	}
 
 	status, err := h.tallyClient.Ping(ctx)

@@ -401,6 +401,10 @@ func main() {
 			return nil
 		},
 	})
+	srv.SetUpdaterStatusProvider(autoUpdater.Status)
+	if !cfg.Updater.AutoApply {
+		log.Printf("[WARN] Auto-update auto_apply is disabled (config=%q). Set updater.auto_apply: true to receive automatic updates.", configPath)
+	}
 	go autoUpdater.Run(ctx)
 
 	// Step 7b: Start 1erp.work outbound relay if enabled (only connects when logged in)

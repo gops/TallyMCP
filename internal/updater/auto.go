@@ -24,17 +24,48 @@ type AutoConfig struct {
 	Logf          func(format string, args ...any)
 }
 
+// AutoStatus is a thread-safe snapshot of the background auto-updater's state.
+type AutoStatus struct {
+	CurrentVersion       string    `json:"current_version"`
+	Repo                 string    `json:"repo,omitempty"`
+	AutoApply            bool      `json:"auto_apply"`
+	CheckIntervalSeconds int       `json:"check_interval_seconds"`
+	LastCheckedAt        time.Time `json:"last_checked_at,omitempty"`
+	LatestVersion        string    `json:"latest_version,omitempty"`
+	UpdateAvailable      bool      `json:"update_available"`
+	LastError            string    `json:"last_error,omitempty"`
+}
+
 // AutoUpdater periodically polls GitHub Releases for new versions using conditional
 // ETag requests and, when AutoApply is enabled, downloads, installs, and restarts
 // the application automatically.
 type AutoUpdater struct {
-	cfg           AutoConfig
-	mu            sync.Mutex
-	updating      bool
-	lastETag      string
-	notifiedTag   string
-	lastErrMsg    string
-	lastErrLogged time.Time
+	cfg             AutoConfig
+	mu              sync.Mutex
+	updating        bool
+	lastETag        string
+	notifiedTag     string
+	lastErrMsg      string
+	lastErrLogged   time.Time
+	lastCheckedAt   time.Time
+	latestVersion   string
+	updateAvailable bool
+}
+
+// Status returns a snapshot of the auto-updater configuration and latest check result.
+func (u *AutoUpdater) Status() AutoStatus {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return AutoStatus{
+		CurrentVersion:       u.cfg.CurrentVersion,
+		Repo:                 strings.TrimSpace(u.cfg.Repo),
+		AutoApply:            u.cfg.AutoApply,
+		CheckIntervalSeconds: int(u.cfg.Interval / time.Second),
+		LastCheckedAt:        u.lastCheckedAt,
+		LatestVersion:        u.latestVersion,
+		UpdateAvailable:      u.updateAvailable,
+		LastError:            u.lastErrMsg,
+	}
 }
 
 // NewAutoUpdater constructs a new AutoUpdater with sensible defaults.
@@ -109,6 +140,11 @@ func (u *AutoUpdater) CheckOnce(ctx context.Context) bool {
 	rel, newETag, notModified, err := fetchLatestReleaseWithETag(checkCtx, u.cfg.APIBaseURL, u.cfg.Repo, etag)
 	cancel()
 
+	now := time.Now().UTC()
+	u.mu.Lock()
+	u.lastCheckedAt = now
+	u.mu.Unlock()
+
 	if err != nil {
 		u.logThrottledError(fmt.Sprintf("Auto-update check failed: %v", err))
 		return false
@@ -148,6 +184,11 @@ func (u *AutoUpdater) CheckOnce(ctx context.Context) bool {
 		ChecksumsURL:   checksumsURL,
 	}
 
+	u.mu.Lock()
+	u.latestVersion = info.LatestVersion
+	u.updateAvailable = info.HasUpdate
+	u.mu.Unlock()
+
 	if !info.HasUpdate {
 		u.mu.Lock()
 		u.lastETag = newETag
@@ -178,7 +219,7 @@ func (u *AutoUpdater) CheckOnce(ctx context.Context) bool {
 
 	if err != nil {
 		// Do not advance ETag on failure so the next poll retries cleanly.
-		u.cfg.Logf("[WARN] Auto-update to %s failed: %v", info.LatestVersion, err)
+		u.logThrottledError(fmt.Sprintf("Auto-update to %s failed: %v", info.LatestVersion, err))
 		return false
 	}
 

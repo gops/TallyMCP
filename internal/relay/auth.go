@@ -28,6 +28,9 @@ const DefaultServerURL = "https://1erp.work"
 // ErrNotLoggedIn is returned when no valid 1erp.work credentials exist locally.
 var ErrNotLoggedIn = errors.New("not logged in to 1erp.work")
 
+// ErrAuthRevoked is returned when 1erp.work permanently rejects refresh/access credentials (HTTP 401/403).
+var ErrAuthRevoked = errors.New("1erp.work credentials expired or revoked")
+
 // Credentials holds the OAuth2 / device token state for connecting to 1erp.work.
 type Credentials struct {
 	AccessToken  string    `json:"access_token"`
@@ -283,7 +286,10 @@ func LoginWithBrowser(ctx context.Context, serverURL, credsPath string) (*Creden
 		}
 	})
 
-	srv := &http.Server{Handler: mux}
+	srv := &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
 	go func() { _ = srv.Serve(listener) }()
 	defer func() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -433,7 +439,7 @@ func RefreshIfNeeded(ctx context.Context, creds *Credentials, credsPath string) 
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return nil, fmt.Errorf("1erp.work refresh token expired or revoked (HTTP %d); please log in again", resp.StatusCode)
+		return nil, fmt.Errorf("%w (HTTP %d); please log in again", ErrAuthRevoked, resp.StatusCode)
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("token refresh failed with HTTP %d", resp.StatusCode)

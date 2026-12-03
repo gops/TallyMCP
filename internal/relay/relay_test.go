@@ -2,11 +2,16 @@ package relay
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -204,5 +209,125 @@ func TestCredentialsDPAPIEnvelopeHandling(t *testing.T) {
 	}
 	if _, err := LoadCredentials(credsPath); err == nil || !strings.Contains(err.Error(), "Windows DPAPI") {
 		t.Errorf("expected Windows DPAPI error on non-Windows, got: %v", err)
+	}
+}
+
+func TestClient_TransientRefreshErrorRetriesAndRecovers(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/tally-relay/token" {
+			n := attempts.Add(1)
+			if n == 1 {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  "fresh-tok-2",
+				"refresh_token": "fresh-ref-2",
+				"expires_in":    3600,
+			})
+			return
+		}
+		// Reject WS handshake after refresh succeeds so test can inspect state cleanly
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+
+	tmpDir := t.TempDir()
+	credsPath := filepath.Join(tmpDir, "creds.json")
+	wsURL := strings.Replace(srv.URL, "http://", "ws://", 1) + "/ws"
+	if err := SaveCredentials(credsPath, &Credentials{
+		AccessToken:  "expired-tok",
+		RefreshToken: "ref-1",
+		ExpiresAt:    time.Now().UTC().Add(-1 * time.Minute),
+		DeviceID:     "dev-1",
+		DeviceName:   "PC",
+		ServerURL:    srv.URL,
+		RelayWSURL:   wsURL,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	c := NewClient(credsPath, false, "v1.0.27", nil)
+	c.initialBackoff = 10 * time.Millisecond
+	c.maxBackoff = 50 * time.Millisecond
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	err := c.Run(ctx)
+	if !errors.Is(err, ErrWSUnauthorized) {
+		t.Fatalf("expected relay to retry past 502 refresh and reach WS handshake (401), got: %v", err)
+	}
+	if attempts.Load() < 2 {
+		t.Errorf("expected at least 2 token refresh attempts, got %d", attempts.Load())
+	}
+	updated, loadErr := LoadCredentials(credsPath)
+	if loadErr != nil || updated.AccessToken != "fresh-tok-2" {
+		t.Errorf("expected refreshed token saved to disk, got %+v err=%v", updated, loadErr)
+	}
+}
+
+func TestClient_RevokedRefreshTokenStopsRelay(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+
+	tmpDir := t.TempDir()
+	credsPath := filepath.Join(tmpDir, "creds.json")
+	if err := SaveCredentials(credsPath, &Credentials{
+		AccessToken:  "expired-tok",
+		RefreshToken: "revoked-ref",
+		ExpiresAt:    time.Now().UTC().Add(-1 * time.Minute),
+		DeviceID:     "dev-1",
+		ServerURL:    srv.URL,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	c := NewClient(credsPath, false, "v1.0.27", nil)
+	err := c.Run(context.Background())
+	if !errors.Is(err, ErrAuthRevoked) {
+		t.Fatalf("expected ErrAuthRevoked on 401 refresh, got: %v", err)
+	}
+	if st := c.Status(); st.State != StateAuthRequired {
+		t.Errorf("expected StateAuthRequired, got %+v", st)
+	}
+}
+
+func TestLoginWithTokenAndNextBackoff(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer valid-api-tok" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"tenant_id":  "t-42",
+			"user_email": "ops@acme.in",
+		})
+	}))
+	defer srv.Close()
+
+	tmpDir := t.TempDir()
+	credsPath := filepath.Join(tmpDir, "creds.json")
+	creds, err := LoginWithToken(context.Background(), srv.URL, "valid-api-tok", credsPath)
+	if err != nil {
+		t.Fatalf("LoginWithToken failed: %v", err)
+	}
+	if creds.TenantID != "t-42" || creds.UserEmail != "ops@acme.in" {
+		t.Errorf("unexpected creds: %+v", creds)
+	}
+	if _, err := LoginWithToken(context.Background(), srv.URL, "bad-tok", credsPath); err == nil {
+		t.Errorf("expected error for invalid token")
+	}
+
+	if got := nextBackoff(2*time.Second, 60*time.Second); got != 4*time.Second {
+		t.Errorf("nextBackoff(2s) = %v, want 4s", got)
+	}
+	if got := nextBackoff(40*time.Second, 60*time.Second); got != 60*time.Second {
+		t.Errorf("nextBackoff(40s, max 60s) = %v, want 60s", got)
 	}
 }

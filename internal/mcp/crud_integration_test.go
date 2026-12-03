@@ -16,6 +16,7 @@ import (
 	"tally-mcp/internal/config"
 	mcppkg "tally-mcp/internal/mcp"
 	"tally-mcp/internal/tally"
+	"tally-mcp/internal/updater"
 )
 
 // statefulTallyMock simulates multi-company Tally XML HTTP responses across read, create, update, merge, and delete flows.
@@ -726,5 +727,87 @@ func TestFullWorkflowIntegration_MultiCompanyDryRunCRUDMerge(t *testing.T) {
 	audits := client.AuditLogs()
 	if len(audits) < 7 {
 		t.Errorf("expected structured audit logs for all preview/live mutations, got %d", len(audits))
+	}
+}
+
+func TestDestructiveDefaultsReadOnlyUpdateAndStatusVisibility(t *testing.T) {
+	mock := newStatefulTallyMock()
+	client := tally.NewClient(config.TallyConfig{URL: "http://mock-tally:9000", CacheTTLSeconds: 30})
+	client.SetTransport(mock)
+
+	handlers := mcppkg.NewToolHandlers(client, "v1.0.27", "gops/TallyMCP", "json")
+	handlers.SetUpdaterStatusProvider(func() updater.AutoStatus {
+		return updater.AutoStatus{
+			CurrentVersion:       "v1.0.27",
+			Repo:                 "gops/TallyMCP",
+			AutoApply:            true,
+			CheckIntervalSeconds: 300,
+			LatestVersion:        "v1.0.27",
+			UpdateAvailable:      false,
+		}
+	})
+	ctx := context.Background()
+
+	// 1. Destructive tools default to dry_run=true when omitted
+	dvRes, err := handlers.HandleDeleteVoucher(ctx, mcp.CallToolRequest{
+		Params: mcp.CallToolParams{Name: "tally_delete_voucher", Arguments: map[string]any{"company": "Alpha & Co", "master_id": "103"}},
+	})
+	if err != nil || dvRes.IsError || !strings.Contains(dvRes.Content[0].(mcp.TextContent).Text, `"status":"preview"`) {
+		t.Fatalf("expected tally_delete_voucher to default to preview, got err=%v res=%+v", err, dvRes)
+	}
+	if _, exists := mock.vouchers["Alpha & Co"]["103"]; !exists {
+		t.Fatalf("voucher 103 must NOT be deleted when dry_run is omitted")
+	}
+
+	dlRes, err := handlers.HandleDeleteLedger(ctx, mcp.CallToolRequest{
+		Params: mcp.CallToolParams{Name: "tally_delete_ledger", Arguments: map[string]any{"company": "Alpha & Co", "name": "Unused Ledger"}},
+	})
+	if err != nil || dlRes.IsError || !strings.Contains(dlRes.Content[0].(mcp.TextContent).Text, `"status":"preview"`) {
+		t.Fatalf("expected tally_delete_ledger to default to preview, got err=%v res=%+v", err, dlRes)
+	}
+	if _, exists := mock.ledgers["Alpha & Co"]["unused ledger"]; !exists {
+		t.Fatalf("Unused Ledger must NOT be deleted when dry_run is omitted")
+	}
+
+	mgRes, err := handlers.HandleMergeLedgers(ctx, mcp.CallToolRequest{
+		Params: mcp.CallToolParams{Name: "tally_merge_ledgers", Arguments: map[string]any{"company": "Alpha & Co", "source_ledger": "Dup Acme", "target_ledger": "Acme & Co"}},
+	})
+	if err != nil || mgRes.IsError || !strings.Contains(mgRes.Content[0].(mcp.TextContent).Text, `"status":"preview"`) {
+		t.Fatalf("expected tally_merge_ledgers to default to preview, got err=%v res=%+v", err, mgRes)
+	}
+	if _, exists := mock.ledgers["Alpha & Co"]["dup acme"]; !exists {
+		t.Fatalf("Dup Acme must NOT be merged/deleted when dry_run is omitted")
+	}
+
+	// 2. system_apply_update is blocked in read-only mode (both context and global)
+	roCtx := mcppkg.WithReadOnlyContext(ctx)
+	updRes, err := handlers.HandleApplyUpdate(roCtx, mcp.CallToolRequest{
+		Params: mcp.CallToolParams{Name: "system_apply_update"},
+	})
+	if err != nil || !updRes.IsError || !strings.Contains(updRes.Content[0].(mcp.TextContent).Text, "read-only") {
+		t.Fatalf("expected system_apply_update blocked in read-only context, got err=%v res=%+v", err, updRes)
+	}
+
+	// 3. tally_status and tally://context expose server_version and auto_update
+	stRes, err := handlers.HandleTallyStatus(ctx, mcp.CallToolRequest{
+		Params: mcp.CallToolParams{Name: "tally_status"},
+	})
+	if err != nil || stRes.IsError {
+		t.Fatalf("HandleTallyStatus failed: err=%v res=%+v", err, stRes)
+	}
+	stTxt := stRes.Content[0].(mcp.TextContent).Text
+	if !strings.Contains(stTxt, `"server_version":"v1.0.27"`) || !strings.Contains(stTxt, `"auto_apply":true`) {
+		t.Errorf("expected server_version and auto_update in tally_status, got: %s", stTxt)
+	}
+
+	ctxRes, err := handlers.HandleResourceContext(ctx, mcp.ReadResourceRequest{
+		Params: mcp.ReadResourceParams{URI: "tally://context"},
+	})
+	if err != nil || len(ctxRes) == 0 {
+		t.Fatalf("HandleResourceContext failed: %v", err)
+	}
+	ctxTxt := ctxRes[0].(mcp.TextResourceContents).Text
+	if !strings.Contains(ctxTxt, `"server_version":"v1.0.27"`) || !strings.Contains(ctxTxt, `"auto_apply":true`) {
+		t.Errorf("expected server_version and auto_update in tally://context, got: %s", ctxTxt)
 	}
 }

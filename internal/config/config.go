@@ -272,6 +272,20 @@ func applyEnvOverrides(cfg *Config) {
 		valLower := strings.ToLower(strings.TrimSpace(val))
 		cfg.Updater.AutoApply = valLower == "true" || valLower == "1" || valLower == "yes" || valLower == "on"
 	}
+	if val := os.Getenv("TALLY_UPDATER_EXPOSE_MCP_TOOLS"); val != "" {
+		valLower := strings.ToLower(strings.TrimSpace(val))
+		cfg.Updater.ExposeMCPTools = valLower == "true" || valLower == "1" || valLower == "yes" || valLower == "on"
+	}
+	if val := os.Getenv("TALLY_LOCKED_BEFORE_DATE"); val != "" {
+		cfg.Tally.LockedBeforeDate = strings.TrimSpace(val)
+	}
+	if val := os.Getenv("TALLY_AUDIT_LOG_FILE"); val != "" {
+		cfg.Tally.AuditLogFile = strings.TrimSpace(val)
+	}
+	if val := os.Getenv("TALLY_STRICT_ACCOUNTING_RULES"); val != "" {
+		valLower := strings.ToLower(strings.TrimSpace(val))
+		cfg.Tally.StrictAccountingRules = valLower == "true" || valLower == "1" || valLower == "yes" || valLower == "on"
+	}
 }
 
 // WriteDefaultConfigFile writes a fully commented default config file to path.
@@ -286,6 +300,8 @@ server:
   transport: "sse"
   # Default serialization format for tool responses: "toon" (Token-Oriented Object Notation)
   payload_format: "toon"
+  # Read-only mode: blocks mutating MCP tools (e.g. tally_create_ledger, tally_create_voucher)
+  read_only: false
 
 tally:
   # HTTP address of Tally ERP 9 or TallyPrime
@@ -300,18 +316,34 @@ tally:
   # Throttle cooldown in milliseconds between queries (ensures no parallel queries)
   throttle_ms: 15
   # In-memory cache TTL for master data in seconds (instant sub-millisecond repeated queries)
-  cache_ttl_seconds: 30
+  cache_ttl_seconds: 120
   # Optional path to tally.exe / TallyPrime executable (e.g. "C:\\Program Files\\TallyPrime\\tally.exe")
   # If left empty, standard installation directories are automatically searched.
   exe_path: ""
   # Automatically start Tally if not running when an MCP request arrives or when server starts
   auto_start: false
+  # Period lock: reject any voucher create/update/alter/cancel/delete on or before this date (YYYY-MM-DD or YYYYMMDD)
+  locked_before_date: ""
+  # Optional path to append-only JSONL audit log file for all mutating operations
+  audit_log_file: ""
+  # Enforce accounting rules (e.g. Contra Cash/Bank only) as hard errors instead of preview warnings
+  strict_accounting_rules: false
 
 auth:
   # Set to true to require authentication from LAN clients
   enabled: false
   # Secret key to authenticate. Clients pass: Authorization: Bearer <key> or ?token=<key>
   api_key: ""
+  # Set to true to reject ?token= / ?api_key= query parameters and only accept header auth
+  disable_query_token: false
+
+relay:
+  # Enable outbound WebSocket relay to 1erp.work (only connects after logging in via --1erp-login)
+  enabled: true
+  # 1erp.work server URL (must be https:// for non-localhost)
+  server_url: "https://1erp.work"
+  # Keep false for safety: relayed requests from 1erp.work run in read-only mode by default
+  allow_writes: false
 
 updater:
   # GitHub repository coordinates to check for new releases (owner/repo)
