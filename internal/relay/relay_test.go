@@ -331,3 +331,67 @@ func TestLoginWithTokenAndNextBackoff(t *testing.T) {
 		t.Errorf("nextBackoff(40s, max 60s) = %v, want 60s", got)
 	}
 }
+
+func TestClientStartStopAndMarkLoggedOutLifecycle(t *testing.T) {
+	var dialed atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		dialed.Add(1)
+		// Respond 503 so client keeps backing off cleanly until Stop() is called
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	tmpDir := t.TempDir()
+	credsPath := filepath.Join(tmpDir, "1erp-credentials.json")
+
+	c := NewClient(credsPath, false, "v1.0.29", nil)
+	c.initialBackoff = 20 * time.Millisecond
+	c.maxBackoff = 50 * time.Millisecond
+
+	appCtx, appCancel := context.WithCancel(context.Background())
+	defer appCancel()
+
+	// 1. Start before login: stays auth_required and makes zero network requests
+	c.Start(appCtx)
+	if st := c.Status(); st.State != StateAuthRequired || st.LoggedIn {
+		t.Fatalf("expected auth_required before login, got %+v", st)
+	}
+	if dialed.Load() != 0 {
+		t.Fatalf("expected zero dial attempts before login, got %d", dialed.Load())
+	}
+
+	// 2. Simulate tray login saving credentials, then hot-starting the relay without restart
+	wsURL := strings.Replace(srv.URL, "http://", "ws://", 1) + "/ws"
+	if err := SaveCredentials(credsPath, &Credentials{
+		AccessToken: "tok-live",
+		UserEmail:   "owner@acme.in",
+		TenantID:    "tenant-99",
+		DeviceID:    "dev-99",
+		DeviceName:  "TALLY-PC",
+		ServerURL:   srv.URL,
+		RelayWSURL:  wsURL,
+	}); err != nil {
+		t.Fatalf("SaveCredentials failed: %v", err)
+	}
+
+	c.Start(appCtx)
+	// Immediately after Start(), state must already reflect the logged-in user
+	if st := c.Status(); !st.LoggedIn || st.UserEmail != "owner@acme.in" {
+		t.Fatalf("expected immediate logged-in status after Start(), got %+v", st)
+	}
+
+	// Wait for at least one outbound dial attempt
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && dialed.Load() == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if dialed.Load() == 0 {
+		t.Fatalf("expected relay to dial after hot-start")
+	}
+
+	// 3. Logout stops active relay and clears state/identity
+	c.MarkLoggedOut()
+	if st := c.Status(); st.State != StateAuthRequired || st.LoggedIn || st.UserEmail != "" || st.DeviceID != "" {
+		t.Fatalf("expected clean auth_required state after MarkLoggedOut, got %+v", st)
+	}
+}

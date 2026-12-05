@@ -16,9 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 )
@@ -594,15 +592,4 @@ func randomBase64URL(nBytes int) (string, error) {
 func pkceChallengeS256(verifier string) string {
 	sum := sha256.Sum256([]byte(verifier))
 	return base64.RawURLEncoding.EncodeToString(sum[:])
-}
-
-func openBrowser(targetURL string) error {
-	switch runtime.GOOS {
-	case "windows":
-		return exec.Command("rundll32", "url.dll,FileProtocolHandler", targetURL).Start()
-	case "darwin":
-		return exec.Command("open", targetURL).Start()
-	default:
-		return exec.Command("xdg-open", targetURL).Start()
-	}
 }

@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -109,6 +110,9 @@ const (
 	idCheckUpdate     = 2008
 	idExit            = 2009
 	idStartTally      = 2010
+	id1ERPStatus      = 2011
+	id1ERPLogin       = 2012
+	id1ERPLogout      = 2013
 )
 
 type wndClassExW struct {
@@ -161,10 +165,11 @@ type notifyIconDataW struct {
 }
 
 var (
-	currentAppCfg Config
-	currentHwnd   uintptr
-	currentNID    notifyIconDataW
-	trayMu        sync.Mutex
+	currentAppCfg       Config
+	currentHwnd         uintptr
+	currentNID          notifyIconDataW
+	trayMu              sync.Mutex
+	login1ERPInProgress atomic.Bool
 )
 
 // AttachParentConsole attaches to the parent console if started from Command Prompt or PowerShell.
@@ -362,6 +367,32 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 			startTallyText, _ := syscall.UTF16PtrFromString("▶️ Start Tally")
 			procAppendMenuW.Call(hMenu, MF_STRING, idStartTally, uintptr(unsafe.Pointer(startTallyText)))
 
+			if cfg.On1ERPLogin != nil || cfg.Get1ERPStatus != nil {
+				procAppendMenuW.Call(hMenu, MF_SEPARATOR, 0, 0)
+
+				var relayStatus RelayStatus
+				if cfg.Get1ERPStatus != nil {
+					relayStatus = cfg.Get1ERPStatus()
+				}
+				loginBusy := login1ERPInProgress.Load()
+
+				relayStatusText, _ := syscall.UTF16PtrFromString(FormatRelayMenuStatus(relayStatus, loginBusy))
+				procAppendMenuW.Call(hMenu, MF_STRING|MF_DISABLED|MF_GRAYED, id1ERPStatus, uintptr(unsafe.Pointer(relayStatusText)))
+
+				if loginBusy {
+					busyText, _ := syscall.UTF16PtrFromString("⏳ Logging in to 1erp.work...")
+					procAppendMenuW.Call(hMenu, MF_STRING|MF_DISABLED|MF_GRAYED, id1ERPLogin, uintptr(unsafe.Pointer(busyText)))
+				} else if relayStatus.LoggedIn {
+					if cfg.On1ERPLogout != nil {
+						logoutText, _ := syscall.UTF16PtrFromString("🚪 Log out from 1erp.work")
+						procAppendMenuW.Call(hMenu, MF_STRING, id1ERPLogout, uintptr(unsafe.Pointer(logoutText)))
+					}
+				} else if cfg.On1ERPLogin != nil {
+					loginText, _ := syscall.UTF16PtrFromString("🔐 Log in to 1erp.work...")
+					procAppendMenuW.Call(hMenu, MF_STRING, id1ERPLogin, uintptr(unsafe.Pointer(loginText)))
+				}
+			}
+
 			procAppendMenuW.Call(hMenu, MF_SEPARATOR, 0, 0)
 
 			var dashMenuTitle string
@@ -438,6 +469,72 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 				} else {
 					showTrayBalloon("Tally MCP", "Tally started and connected successfully!")
 				}
+			}()
+
+		case id1ERPLogin:
+			go func() {
+				if cfg.On1ERPLogin == nil {
+					return
+				}
+				if !login1ERPInProgress.CompareAndSwap(false, true) {
+					showTrayBalloon("1erp.work Login", "A 1erp.work login is already in progress. Complete sign-in in your browser.")
+					return
+				}
+				defer login1ERPInProgress.Store(false)
+
+				showTrayBalloon("1erp.work Login", "Opening your browser to sign in to 1erp.work...")
+				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+				defer cancel()
+
+				userEmail, relayEnabled, err := cfg.On1ERPLogin(ctx)
+				if err != nil {
+					titlePtr, _ := syscall.UTF16PtrFromString("Tally MCP - 1erp.work Login")
+					failPtr, _ := syscall.UTF16PtrFromString(fmt.Sprintf("Failed to log in to 1erp.work: %v", err))
+					procMessageBoxW.Call(hwnd, uintptr(unsafe.Pointer(failPtr)), uintptr(unsafe.Pointer(titlePtr)), MB_OK|MB_ICONERROR)
+					return
+				}
+
+				if relayEnabled {
+					if userEmail != "" {
+						showTrayBalloon("1erp.work Connected", fmt.Sprintf("Signed in as %s. Cloud relay is now active.", userEmail))
+					} else {
+						showTrayBalloon("1erp.work Connected", "Signed in to 1erp.work. Cloud relay is now active.")
+					}
+				} else {
+					if userEmail != "" {
+						showTrayBalloon("1erp.work Login", fmt.Sprintf("Signed in as %s. Set relay.enabled: true in config.yaml to connect.", userEmail))
+					} else {
+						showTrayBalloon("1erp.work Login", "Signed in to 1erp.work. Set relay.enabled: true in config.yaml to connect.")
+					}
+				}
+			}()
+
+		case id1ERPLogout:
+			go func() {
+				if cfg.On1ERPLogout == nil || login1ERPInProgress.Load() {
+					return
+				}
+				var accountInfo string
+				if cfg.Get1ERPStatus != nil {
+					if st := cfg.Get1ERPStatus(); st.UserEmail != "" {
+						accountInfo = fmt.Sprintf(" (%s)", st.UserEmail)
+					}
+				}
+				titlePtr, _ := syscall.UTF16PtrFromString("Tally MCP - 1erp.work")
+				msgPtr, _ := syscall.UTF16PtrFromString(fmt.Sprintf("Disconnect this PC from 1erp.work%s and remove saved credentials?", accountInfo))
+				res, _, _ := procMessageBoxW.Call(hwnd, uintptr(unsafe.Pointer(msgPtr)), uintptr(unsafe.Pointer(titlePtr)), MB_YESNO|MB_ICONQUESTION)
+				if res != IDYES {
+					return
+				}
+
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				if err := cfg.On1ERPLogout(ctx); err != nil {
+					failPtr, _ := syscall.UTF16PtrFromString(fmt.Sprintf("Failed to log out from 1erp.work: %v", err))
+					procMessageBoxW.Call(hwnd, uintptr(unsafe.Pointer(failPtr)), uintptr(unsafe.Pointer(titlePtr)), MB_OK|MB_ICONERROR)
+					return
+				}
+				showTrayBalloon("1erp.work", "Logged out from 1erp.work. Cloud relay disconnected.")
 			}()
 
 		case idOpenDash:

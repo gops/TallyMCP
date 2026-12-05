@@ -76,6 +76,10 @@ type Client struct {
 	deviceID  string
 	serverURL string
 	lastError string
+
+	runMu     sync.Mutex
+	runCancel context.CancelFunc
+	runDone   chan struct{}
 }
 
 // NewClient creates a new 1erp.work relay client.
@@ -125,6 +129,63 @@ func (c *Client) setState(state RelayState, creds *Credentials, errMsg string) {
 		c.tenantID = ""
 		c.deviceID = ""
 	}
+}
+
+// Start launches the relay loop in a background goroutine bound to parentCtx.
+// If a previous background relay session is active, it is cleanly stopped first.
+func (c *Client) Start(parentCtx context.Context) {
+	c.runMu.Lock()
+	defer c.runMu.Unlock()
+
+	c.stopLocked()
+
+	if creds, err := LoadCredentials(c.credsPath); err == nil {
+		c.setState(StateConnecting, creds, "")
+	} else if errors.Is(err, ErrNotLoggedIn) {
+		c.setState(StateAuthRequired, nil, "")
+		return
+	}
+
+	runCtx, cancel := context.WithCancel(parentCtx)
+	done := make(chan struct{})
+	c.runCancel = cancel
+	c.runDone = done
+
+	go func() {
+		defer close(done)
+		if err := c.Run(runCtx); err != nil && runCtx.Err() == nil {
+			log.Printf("[WARN] 1ERP Relay stopped: %v", err)
+		}
+	}()
+}
+
+// Stop cancels any active background relay session started via Start and waits briefly for exit.
+func (c *Client) Stop() {
+	c.runMu.Lock()
+	defer c.runMu.Unlock()
+	c.stopLocked()
+}
+
+func (c *Client) stopLocked() {
+	if c.runCancel == nil {
+		return
+	}
+	c.runCancel()
+	done := c.runDone
+	c.runCancel = nil
+	c.runDone = nil
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+		}
+	}
+}
+
+// MarkLoggedOut stops any active relay session and resets local state to auth_required.
+func (c *Client) MarkLoggedOut() {
+	c.Stop()
+	c.setState(StateAuthRequired, nil, "")
 }
 
 // Run connects to the 1erp.work relay if logged in and maintains the tunnel until ctx is cancelled.

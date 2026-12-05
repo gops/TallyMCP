@@ -407,16 +407,15 @@ func main() {
 	}
 	go autoUpdater.Run(ctx)
 
-	// Step 7b: Start 1erp.work outbound relay if enabled (only connects when logged in)
+	// Step 7b: Initialize 1erp.work outbound relay (starts immediately if enabled and logged in,
+	// or live-connects right after the user signs in from the system tray menu)
+	allowRelayWrites := cfg.Relay.AllowWrites && !cfg.Server.ReadOnly
+	relayClient := relay.NewClient(cfg.Relay.CredentialsFile, allowRelayWrites, Version, srv.ServeRelayMCP)
+	srv.SetRelayStatusProvider(relayClient.Status)
 	if cfg.Relay.Enabled {
-		allowRelayWrites := cfg.Relay.AllowWrites && !cfg.Server.ReadOnly
-		relayClient := relay.NewClient(cfg.Relay.CredentialsFile, allowRelayWrites, Version, srv.ServeRelayMCP)
-		go func() {
-			if err := relayClient.Run(ctx); err != nil {
-				log.Printf("[WARN] 1ERP Relay stopped: %v", err)
-			}
-		}()
+		relayClient.Start(ctx)
 	}
+	defer relayClient.Stop()
 
 	serverDone := make(chan struct{})
 	serverErrChan := make(chan error, 1)
@@ -480,6 +479,46 @@ func main() {
 				return "error", err.Error(), err
 			}
 			return res.Status, res.Message, nil
+		},
+		Get1ERPStatus: func() tray.RelayStatus {
+			st := relayClient.Status()
+			res := tray.RelayStatus{
+				Enabled:   cfg.Relay.Enabled,
+				LoggedIn:  st.LoggedIn,
+				State:     string(st.State),
+				UserEmail: st.UserEmail,
+				ServerURL: st.ServerURL,
+				LastError: st.LastError,
+			}
+			if res.ServerURL == "" {
+				res.ServerURL = cfg.Relay.ServerURL
+			}
+			if !cfg.Relay.Enabled {
+				if creds, err := relay.LoadCredentials(cfg.Relay.CredentialsFile); err == nil {
+					res.LoggedIn = true
+					res.UserEmail = creds.UserEmail
+					if creds.ServerURL != "" {
+						res.ServerURL = creds.ServerURL
+					}
+				}
+			}
+			return res
+		},
+		On1ERPLogin: func(c context.Context) (string, bool, error) {
+			creds, err := relay.LoginWithBrowser(c, cfg.Relay.ServerURL, cfg.Relay.CredentialsFile)
+			if err != nil {
+				return "", false, err
+			}
+			if cfg.Relay.Enabled {
+				relayClient.Start(ctx)
+			}
+			return creds.UserEmail, cfg.Relay.Enabled, nil
+		},
+		On1ERPLogout: func(c context.Context) error {
+			relayClient.Stop()
+			err := relay.Logout(c, cfg.Relay.CredentialsFile)
+			relayClient.MarkLoggedOut()
+			return err
 		},
 		OnCheckUpdate: func(c context.Context) (bool, string, string, error) {
 			info, err := updater.CheckForUpdate(c, Version, cfg.Updater.GitHubRepo)

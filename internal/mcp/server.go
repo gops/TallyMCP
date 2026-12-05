@@ -20,6 +20,7 @@ import (
 
 	"tally-mcp/internal/auth"
 	"tally-mcp/internal/config"
+	"tally-mcp/internal/relay"
 	"tally-mcp/internal/tally"
 	"tally-mcp/internal/updater"
 )
@@ -33,6 +34,7 @@ type Server struct {
 	version         string
 	activePort      int
 	updaterStatusFn func() updater.AutoStatus
+	relayStatusFn   func() relay.StatusSnapshot
 	mu              sync.Mutex
 }
 
@@ -49,6 +51,24 @@ func (s *Server) SetUpdaterStatusProvider(fn func() updater.AutoStatus) {
 func (s *Server) getUpdaterStatus() *updater.AutoStatus {
 	s.mu.Lock()
 	fn := s.updaterStatusFn
+	s.mu.Unlock()
+	if fn == nil {
+		return nil
+	}
+	st := fn()
+	return &st
+}
+
+// SetRelayStatusProvider wires live 1erp.work relay status into /health and the web dashboard.
+func (s *Server) SetRelayStatusProvider(fn func() relay.StatusSnapshot) {
+	s.mu.Lock()
+	s.relayStatusFn = fn
+	s.mu.Unlock()
+}
+
+func (s *Server) getRelayStatus() *relay.StatusSnapshot {
+	s.mu.Lock()
+	fn := s.relayStatusFn
 	s.mu.Unlock()
 	if fn == nil {
 		return nil
@@ -891,6 +911,14 @@ func (s *Server) RunStdio(ctx context.Context) error {
 			if upd := s.getUpdaterStatus(); upd != nil {
 				resp["auto_update"] = upd
 			}
+			if rel := s.getRelayStatus(); rel != nil {
+				resp["relay"] = map[string]any{
+					"enabled":      s.cfg.Relay.Enabled,
+					"state":        rel.State,
+					"logged_in":    rel.LoggedIn,
+					"allow_writes": rel.AllowWrites,
+				}
+			}
 			_ = json.NewEncoder(w).Encode(resp)
 		})
 
@@ -990,6 +1018,14 @@ func (s *Server) RunSSEWithListener(ctx context.Context, listener net.Listener) 
 		if upd := s.getUpdaterStatus(); upd != nil {
 			resp["auto_update"] = upd
 		}
+		if rel := s.getRelayStatus(); rel != nil {
+			resp["relay"] = map[string]any{
+				"enabled":      s.cfg.Relay.Enabled,
+				"state":        rel.State,
+				"logged_in":    rel.LoggedIn,
+				"allow_writes": rel.AllowWrites,
+			}
+		}
 		_ = json.NewEncoder(w).Encode(resp)
 	})
 
@@ -1039,6 +1075,7 @@ func (s *Server) RunSSEWithListener(ctx context.Context, listener net.Listener) 
       <li><strong>Tally Status:</strong> %s</li>
       <li><strong>Auto-start Tally:</strong> %s</li>
       <li><strong>Authentication:</strong> %s</li>
+      <li><strong>1erp.work Cloud Relay:</strong> %s</li>
     </ul>
 
     <h3>Modern MCP Client Configuration (Cursor / Windsurf / VS Code):</h3>
@@ -1075,6 +1112,29 @@ func (s *Server) RunSSEWithListener(ctx context.Context, listener net.Listener) 
 				return "Enabled (API Key required)"
 			}
 			return "Disabled (Open LAN)"
+		}(), func() string {
+			if !s.cfg.Relay.Enabled {
+				return "Disabled in config.yaml"
+			}
+			rel := s.getRelayStatus()
+			if rel == nil {
+				return `<span style="color:#94a3b8;">○ Not connected (Right-click tray → 'Log in to 1erp.work...' or run <code>--1erp-login</code>)</span>`
+			}
+			mode := "read-only"
+			if rel.AllowWrites {
+				mode = "read-write"
+			}
+			switch rel.State {
+			case relay.StateConnected:
+				return fmt.Sprintf(`<span style="color:#10b981;">● Connected (%s)</span>`, mode)
+			case relay.StateConnecting:
+				return `<span style="color:#38bdf8;">● Connecting...</span>`
+			default:
+				if rel.LoggedIn {
+					return `<span style="color:#f59e0b;">○ Reconnecting...</span>`
+				}
+				return `<span style="color:#94a3b8;">○ Not connected (Right-click tray → 'Log in to 1erp.work...' or run <code>--1erp-login</code>)</span>`
+			}
 		}(), port, port)
 	})
 
