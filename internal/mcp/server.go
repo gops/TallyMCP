@@ -452,6 +452,23 @@ func (s *Server) registerTools() {
 		s.handlers.HandleGeneratePDF,
 	)
 
+	// 13b. tally_sync_delta (read-only incremental delta pull for 1ERP sync)
+	s.mcpServer.AddTool(
+		mcp.NewTool("tally_sync_delta",
+			mcp.WithDescription("Pull lossless, AlterID-sorted, paginated JSON batches (companies, groups, units, godowns, ledgers, stock_items, vouchers) for incremental ERP sync."),
+			mcp.WithReadOnlyHintAnnotation(true),
+			mcp.WithIdempotentHintAnnotation(true),
+			mcp.WithString("company", mcp.Description("Target company name (optional for entity_type=companies)")),
+			mcp.WithString("entity_type", mcp.Required(), mcp.Description("Entity collection: companies, groups, units, godowns, ledgers, stock_items, or vouchers")),
+			mcp.WithNumber("since_alter_id", mcp.Description("Return only records with AlterID strictly greater than this cursor (0 for full pull)")),
+			mcp.WithString("from_date", mcp.Description("Optional start date (YYYY-MM-DD or YYYYMMDD) for vouchers/ledgers")),
+			mcp.WithString("to_date", mcp.Description("Optional end date (YYYY-MM-DD or YYYYMMDD) for vouchers/ledgers")),
+			mcp.WithNumber("limit", mcp.Description("Page size (default 250, max 1000)")),
+			mcp.WithNumber("offset", mcp.Description("Zero-based page offset (default 0)")),
+		),
+		s.handlers.HandleSyncDelta,
+	)
+
 	// 14. Mutating tools (omitted in read_only mode to save schema tokens and prevent failed calls)
 	if !s.cfg.Server.ReadOnly {
 		s.mcpServer.AddTool(

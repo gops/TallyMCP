@@ -2382,6 +2382,43 @@ func (h *ToolHandlers) HandleGetAuditLogs(ctx context.Context, req mcp.CallToolR
 	return mcp.NewToolResultText(outStr), nil
 }
 
+// HandleSyncDelta returns untruncated, AlterID-sorted, paginated JSON batches for 1ERP incremental sync.
+func (h *ToolHandlers) HandleSyncDelta(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	entityType := strings.TrimSpace(req.GetString("entity_type", ""))
+	if entityType == "" {
+		return mcp.NewToolResultError("entity_type is required (companies, groups, units, godowns, ledgers, stock_items, vouchers)"), nil
+	}
+	company := strings.TrimSpace(req.GetString("company", ""))
+	if !strings.EqualFold(entityType, "companies") && company == "" {
+		resolved, err := h.resolveCompany(ctx, req)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		company = resolved
+	}
+
+	opts := tally.SyncDeltaOptions{
+		Company:      company,
+		EntityType:   entityType,
+		SinceAlterID: int64(req.GetFloat("since_alter_id", 0)),
+		FromDate:     strings.TrimSpace(req.GetString("from_date", "")),
+		ToDate:       strings.TrimSpace(req.GetString("to_date", "")),
+		Limit:        getIntDefault(req, "limit", 250),
+		Offset:       getIntDefault(req, "offset", 0),
+	}
+
+	res, err := h.tallyClient.FetchSyncDelta(ctx, opts)
+	if err != nil {
+		return mcp.NewToolResultError(fmt.Sprintf("Sync delta query failed: %v", err)), nil
+	}
+	raw, err := json.Marshal(res)
+	if err != nil {
+		return mcp.NewToolResultError(fmt.Sprintf("Encoding sync delta JSON: %v", err)), nil
+	}
+	// Bypass LLM capOutputSize truncation so 1ERP receives lossless sync batches.
+	return mcp.NewToolResultText(string(raw)), nil
+}
+
 func findInMap(m map[string]any, targetKey string) (any, bool) {
 	for k, v := range m {
 		if strings.EqualFold(k, targetKey) {

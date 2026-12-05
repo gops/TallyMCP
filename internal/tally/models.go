@@ -57,7 +57,9 @@ type TallyMessage struct {
 
 // CompanyItem represents a company loaded in Tally.
 type CompanyItem struct {
+	GUID            string `xml:"GUID,omitempty" json:"guid,omitempty"`
 	Name            string `xml:"NAME,attr" json:"name"`
+	NameElem        string `xml:"NAME,omitempty" json:"-"`
 	FormalName      string `xml:"FORMALNAME,omitempty" json:"formal_name,omitempty"`
 	StartingFrom    string `xml:"STARTINGFROM,omitempty" json:"starting_from,omitempty"`
 	BooksFrom       string `xml:"BOOKSFROM,omitempty" json:"books_from,omitempty"`
@@ -78,26 +80,32 @@ type LedgerGSTRegDetail struct {
 
 // LedgerItem represents an account ledger in Tally.
 type LedgerItem struct {
-	Name                string               `xml:"NAME,attr" json:"name"`
-	Parent              string               `xml:"PARENT" json:"parent,omitempty"`
-	ParentAttr          string               `xml:"PARENT,attr" json:"-"`
-	OpeningBalance      float64              `xml:"OPENINGBALANCE" json:"opening_balance"`
-	ClosingBalance      float64              `xml:"CLOSINGBALANCE" json:"closing_balance"`
-	Phone               string               `xml:"LEDGERPHONE,omitempty" json:"phone,omitempty"`
-	Email               string               `xml:"EMAIL,omitempty" json:"email,omitempty"`
-	Contact             string               `xml:"LEDGERCONTACT,omitempty" json:"contact,omitempty"`
-	State               string               `xml:"LEDGERSTATENAME,omitempty" json:"state,omitempty"`
-	PriorState          string               `xml:"PRIORSTATENAME,omitempty" json:"-"`
-	Country             string               `xml:"COUNTRYNAME,omitempty" json:"country,omitempty"`
-	GSTIN               string               `xml:"PARTYGSTIN,omitempty" json:"gstin,omitempty"`
-	GSTRegistrationType string               `xml:"GSTREGISTRATIONTYPE,omitempty" json:"gst_registration_type,omitempty"`
-	PAN                 string               `xml:"INCOMETAXNUMBER,omitempty" json:"pan,omitempty"`
-	IsBillWiseOnRaw     string               `xml:"ISBILLWISEON,omitempty" json:"-"`
-	MaintainBillByBill  bool                 `xml:"-" json:"maintain_bill_by_bill"`
-	CreditPeriod        string               `xml:"BILLCREDITPERIOD,omitempty" json:"credit_period,omitempty"`
-	CreditLimit         string               `xml:"CREDITLIMIT,omitempty" json:"credit_limit,omitempty"`
-	LedGSTRegDetails    []LedgerGSTRegDetail `xml:"LEDGSTREGDETAILS.LIST" json:"-"`
-	LedGSTRegDetailsAlt []LedgerGSTRegDetail `xml:"LEDGSTREGDETAILS" json:"-"`
+	GUID                   string               `xml:"GUID,omitempty" json:"guid,omitempty"`
+	AlterID                int64                `xml:"ALTERID,omitempty" json:"alter_id,omitempty"`
+	Name                   string               `xml:"NAME,attr" json:"name"`
+	Parent                 string               `xml:"PARENT" json:"parent,omitempty"`
+	ParentAttr             string               `xml:"PARENT,attr" json:"-"`
+	OpeningBalance         float64              `xml:"OPENINGBALANCE" json:"opening_balance"`
+	ClosingBalance         float64              `xml:"CLOSINGBALANCE" json:"closing_balance"`
+	Phone                  string               `xml:"LEDGERPHONE,omitempty" json:"phone,omitempty"`
+	Mobile                 string               `xml:"LEDGERMOBILE,omitempty" json:"mobile,omitempty"`
+	Email                  string               `xml:"EMAIL,omitempty" json:"email,omitempty"`
+	Contact                string               `xml:"LEDGERCONTACT,omitempty" json:"contact,omitempty"`
+	State                  string               `xml:"LEDGERSTATENAME,omitempty" json:"state,omitempty"`
+	PriorState             string               `xml:"PRIORSTATENAME,omitempty" json:"-"`
+	Country                string               `xml:"COUNTRYNAME,omitempty" json:"country,omitempty"`
+	Pincode                string               `xml:"PINCODE,omitempty" json:"pincode,omitempty"`
+	GSTIN                  string               `xml:"PARTYGSTIN,omitempty" json:"gstin,omitempty"`
+	GSTRegistrationType    string               `xml:"GSTREGISTRATIONTYPE,omitempty" json:"gst_registration_type,omitempty"`
+	PAN                    string               `xml:"INCOMETAXNUMBER,omitempty" json:"pan,omitempty"`
+	IsBillWiseOnRaw        string               `xml:"ISBILLWISEON,omitempty" json:"-"`
+	MaintainBillByBill     bool                 `xml:"-" json:"maintain_bill_by_bill"`
+	CreditPeriod           string               `xml:"BILLCREDITPERIOD,omitempty" json:"credit_period,omitempty"`
+	CreditLimit            string               `xml:"CREDITLIMIT,omitempty" json:"credit_limit,omitempty"`
+	Address                []string             `xml:"ADDRESS.LIST>ADDRESS" json:"address,omitempty"`
+	OpeningBillAllocations []BillAllocation     `xml:"BILLALLOCATIONS.LIST" json:"opening_bill_allocations,omitempty"`
+	LedGSTRegDetails       []LedgerGSTRegDetail `xml:"LEDGSTREGDETAILS.LIST" json:"-"`
+	LedGSTRegDetailsAlt    []LedgerGSTRegDetail `xml:"LEDGSTREGDETAILS" json:"-"`
 }
 
 // LedgerDetail represents a clean, flat single-ledger profile without raw Tally XML wrapper boilerplate.
@@ -130,33 +138,40 @@ type LedgerDetail struct {
 
 // PartyOverview combines a party's ledger profile, outstanding bills, and recent transactions in a single call.
 type PartyOverview struct {
-	Name             string               `json:"name"`
-	ResolvedFrom     string               `json:"resolved_from,omitempty"`
-	Parent           string               `json:"parent,omitempty"`
-	ClosingBalance   float64              `json:"closing_balance"`
-	BalanceType      string               `json:"balance_type"`
-	Phone            string               `json:"phone,omitempty"`
-	Email            string               `json:"email,omitempty"`
-	GSTIN            string               `json:"gstin,omitempty"`
-	State            string               `json:"state,omitempty"`
-	OutstandingsCount int                 `json:"outstandings_count"`
-	OutstandingBills []OutstandingBillRow `json:"outstanding_bills,omitempty"`
-	RecentCount      int                  `json:"recent_count"`
-	RecentVouchers   []VoucherItem        `json:"recent_vouchers,omitempty"`
+	Name              string               `json:"name"`
+	ResolvedFrom      string               `json:"resolved_from,omitempty"`
+	Parent            string               `json:"parent,omitempty"`
+	ClosingBalance    float64              `json:"closing_balance"`
+	BalanceType       string               `json:"balance_type"`
+	Phone             string               `json:"phone,omitempty"`
+	Email             string               `json:"email,omitempty"`
+	GSTIN             string               `json:"gstin,omitempty"`
+	State             string               `json:"state,omitempty"`
+	OutstandingsCount int                  `json:"outstandings_count"`
+	OutstandingBills  []OutstandingBillRow `json:"outstanding_bills,omitempty"`
+	RecentCount       int                  `json:"recent_count"`
+	RecentVouchers    []VoucherItem        `json:"recent_vouchers,omitempty"`
 }
 
 // StockItemModel represents inventory stock in Tally.
 type StockItemModel struct {
+	GUID           string  `xml:"GUID,omitempty" json:"guid,omitempty"`
+	AlterID        int64   `xml:"ALTERID,omitempty" json:"alter_id,omitempty"`
 	Name           string  `xml:"NAME,attr" json:"name"`
+	PartNo         string  `xml:"PARTNO,omitempty" json:"part_no,omitempty"`
+	MailingName    string  `xml:"MAILINGNAME,omitempty" json:"mailing_name,omitempty"`
 	Parent         string  `xml:"PARENT" json:"parent"`
 	ParentAttr     string  `xml:"PARENT,attr" json:"-"`
 	BaseUnits      string  `xml:"BASEUNITS" json:"base_units"`
+	HSNCode        string  `xml:"HSNCODE,omitempty" json:"hsn_code,omitempty"`
 	OpeningBalance string  `xml:"OPENINGBALANCE,omitempty" json:"opening_balance,omitempty"`
 	OpeningValue   float64 `xml:"OPENINGVALUE,omitempty" json:"opening_value,omitempty"`
 	OpeningRate    string  `xml:"OPENINGRATE,omitempty" json:"opening_rate,omitempty"`
 	ClosingBalance string  `xml:"CLOSINGBALANCE,omitempty" json:"closing_balance,omitempty"`
 	ClosingValue   float64 `xml:"CLOSINGVALUE,omitempty" json:"closing_value,omitempty"`
 	ClosingRate    string  `xml:"CLOSINGRATE,omitempty" json:"closing_rate,omitempty"`
+	StandardCost   string  `xml:"STANDARDCOST,omitempty" json:"standard_cost,omitempty"`
+	StandardPrice  string  `xml:"STANDARDPRICE,omitempty" json:"standard_price,omitempty"`
 }
 
 // CompactLedgerItem provides a lightweight, token-minimized representation of a ledger.
@@ -240,6 +255,8 @@ type PartyBalance struct {
 
 // GroupItem represents an account group hierarchy node in Tally.
 type GroupItem struct {
+	GUID           string  `xml:"GUID,omitempty" json:"guid,omitempty"`
+	AlterID        int64   `xml:"ALTERID,omitempty" json:"alter_id,omitempty"`
 	Name           string  `xml:"NAME,attr" json:"name"`
 	Parent         string  `xml:"PARENT" json:"parent"`
 	ParentAttr     string  `xml:"PARENT,attr" json:"-"`
@@ -292,15 +309,21 @@ type VoucherFilterOptions struct {
 
 // VoucherItem represents an accounting/inventory transaction in Tally.
 type VoucherItem struct {
-	MasterID        string              `xml:"MASTERID,omitempty" json:"master_id,omitempty"`
-	VoucherTypeName string              `xml:"VOUCHERTYPENAME" json:"voucher_type,omitempty"`
-	VoucherNumber   string              `xml:"VOUCHERNUMBER" json:"voucher_number,omitempty"`
-	Date            string              `xml:"DATE" json:"date,omitempty"`
-	EffectiveDate   string              `xml:"EFFECTIVEDATE,omitempty" json:"effective_date,omitempty"`
-	Reference       string              `xml:"REFERENCE,omitempty" json:"reference,omitempty"`
-	PartyLedgerName string              `xml:"PARTYLEDGERNAME,omitempty" json:"party_ledger_name,omitempty"`
-	Amount          float64             `xml:"AMOUNT,omitempty" json:"amount,omitempty"`
-	Narration       string              `xml:"NARRATION,omitempty" json:"narration,omitempty"`
+	GUID             string                  `xml:"GUID,omitempty" json:"guid,omitempty"`
+	AlterID          int64                   `xml:"ALTERID,omitempty" json:"alter_id,omitempty"`
+	MasterID         string                  `xml:"MASTERID,omitempty" json:"master_id,omitempty"`
+	VoucherTypeName  string                  `xml:"VOUCHERTYPENAME" json:"voucher_type,omitempty"`
+	VoucherNumber    string                  `xml:"VOUCHERNUMBER" json:"voucher_number,omitempty"`
+	Date             string                  `xml:"DATE" json:"date,omitempty"`
+	EffectiveDate    string                  `xml:"EFFECTIVEDATE,omitempty" json:"effective_date,omitempty"`
+	Reference        string                  `xml:"REFERENCE,omitempty" json:"reference,omitempty"`
+	PartyLedgerName  string                  `xml:"PARTYLEDGERNAME,omitempty" json:"party_ledger_name,omitempty"`
+	Amount           float64                 `xml:"AMOUNT,omitempty" json:"amount,omitempty"`
+	Narration        string                  `xml:"NARRATION,omitempty" json:"narration,omitempty"`
+	IsCancelledRaw   string                  `xml:"ISCANCELLED,omitempty" json:"-"`
+	IsDeletedRaw     string                  `xml:"ISDELETED,omitempty" json:"-"`
+	IsCancelled      bool                    `xml:"-" json:"is_cancelled,omitempty"`
+	IsDeleted        bool                    `xml:"-" json:"is_deleted,omitempty"`
 	EntriesSummary   string                  `xml:"-" json:"entries_summary,omitempty"`
 	LedgerEntries    []LedgerEntryRecord     `xml:"ALLLEDGERENTRIES.LIST" json:"ledger_entries,omitempty"`
 	InventoryEntries []VoucherInventoryEntry `xml:"ALLINVENTORYENTRIES.LIST" json:"inventory_entries,omitempty"`
@@ -500,14 +523,14 @@ type BankAllocation struct {
 
 // VoucherInventoryEntry represents a stock line item in a sales or purchase invoice.
 type VoucherInventoryEntry struct {
-	StockItemName         string                `xml:"STOCKITEMNAME" json:"stock_item_name"`
-	Rate                  string                `xml:"RATE,omitempty" json:"rate,omitempty"`
-	BilledQty             string                `xml:"BILLEDQTY,omitempty" json:"billed_qty,omitempty"`
-	ActualQty             string                `xml:"ACTUALQTY,omitempty" json:"actual_qty,omitempty"`
-	Amount                float64               `xml:"AMOUNT" json:"amount"`
-	Discount              string                `xml:"DISCOUNT,omitempty" json:"discount,omitempty"`
-	BatchAllocations      []BatchAllocation     `xml:"BATCHALLOCATIONS.LIST" json:"batch_allocations,omitempty"`
-	BatchAllocationsAlt   []BatchAllocation     `xml:"BATCHALLOCATIONS" json:"-"`
+	StockItemName         string               `xml:"STOCKITEMNAME" json:"stock_item_name"`
+	Rate                  string               `xml:"RATE,omitempty" json:"rate,omitempty"`
+	BilledQty             string               `xml:"BILLEDQTY,omitempty" json:"billed_qty,omitempty"`
+	ActualQty             string               `xml:"ACTUALQTY,omitempty" json:"actual_qty,omitempty"`
+	Amount                float64              `xml:"AMOUNT" json:"amount"`
+	Discount              string               `xml:"DISCOUNT,omitempty" json:"discount,omitempty"`
+	BatchAllocations      []BatchAllocation    `xml:"BATCHALLOCATIONS.LIST" json:"batch_allocations,omitempty"`
+	BatchAllocationsAlt   []BatchAllocation    `xml:"BATCHALLOCATIONS" json:"-"`
 	AccountingAllocations []VoucherLedgerEntry `xml:"ACCOUNTINGALLOCATIONS.LIST" json:"accounting_allocations,omitempty"`
 }
 
