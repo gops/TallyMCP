@@ -140,7 +140,8 @@ type Client struct {
 	defaultCompany        string
 	querySem              chan struct{}      // Capacity 1: guarantees strictly 1 query executing at any time (no parallel queries to Tally)
 	queueSem              chan struct{}      // Capacity MaxQueueSize: buffers incoming queries before dropping/rejecting
-	throttleDuration      time.Duration      // Cooldown sleep between consecutive queries
+	throttleDuration      time.Duration      // Minimum cooldown between consecutive queries (kept for diagnostics)
+	pacer                 *tallyPacer        // Rate limiter, adaptive UI-breathing cooldown, and post-timeout recovery pause
 	cache                 *MemoryCache       // In-memory TTL cache for instant lookup of static/master data
 	syncCache             *syncSnapshotCache // Short-TTL, memory-bounded pagination snapshot cache for tally_sync_delta
 	flight                Singleflight       // Coalesces concurrent identical cache misses
@@ -224,7 +225,28 @@ func NewClient(cfg config.TallyConfig) *Client {
 	if cfg.DisableThrottle {
 		throttleMs = 0
 	} else if throttleMs <= 0 {
-		throttleMs = 15
+		throttleMs = 200
+	}
+
+	adaptiveMaxMs := cfg.AdaptiveCooldownMaxMs
+	if cfg.DisableThrottle && adaptiveMaxMs == 0 {
+		adaptiveMaxMs = 0
+	} else if adaptiveMaxMs <= 0 {
+		adaptiveMaxMs = 3000
+	}
+
+	timeoutCooldownMs := cfg.TimeoutCooldownMs
+	if cfg.DisableThrottle && timeoutCooldownMs == 0 {
+		timeoutCooldownMs = 0
+	} else if timeoutCooldownMs <= 0 {
+		timeoutCooldownMs = 5000
+	}
+
+	maxRPM := cfg.MaxRequestsPerMinute
+	if cfg.DisableRateLimit || (cfg.DisableThrottle && maxRPM == 0) {
+		maxRPM = 0
+	} else if maxRPM <= 0 {
+		maxRPM = 60
 	}
 
 	var cache *MemoryCache
@@ -240,14 +262,25 @@ func NewClient(cfg config.TallyConfig) *Client {
 		Proxy: http.ProxyFromEnvironment,
 		DialContext: (&net.Dialer{
 			Timeout:   dialTimeout,
-			KeepAlive: 30 * time.Second,
+			KeepAlive: -1, // Close cleanly after each request; avoid dangling keep-alive sockets on Tally
 		}).DialContext,
-		MaxIdleConns:          16,
-		MaxIdleConnsPerHost:   4,
-		IdleConnTimeout:       60 * time.Second,
+		// CRITICAL: TallyPrime's embedded single-threaded HTTP server on port 9000 stalls on
+		// persistent/reused keep-alive sockets and concurrent connections. Always send
+		// Connection: close and cap to strictly 1 connection per host.
+		DisableKeepAlives:     true,
+		MaxConnsPerHost:       1,
+		MaxIdleConns:          0,
+		MaxIdleConnsPerHost:   -1,
 		TLSHandshakeTimeout:   dialTimeout,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
+
+	pacer := newTallyPacer(pacerConfig{
+		BaseThrottle:    time.Duration(throttleMs) * time.Millisecond,
+		AdaptiveMax:     time.Duration(adaptiveMaxMs) * time.Millisecond,
+		TimeoutCooldown: time.Duration(timeoutCooldownMs) * time.Millisecond,
+		MaxRPM:          maxRPM,
+	})
 
 	return &Client{
 		baseURL: url,
@@ -267,6 +300,7 @@ func NewClient(cfg config.TallyConfig) *Client {
 		querySem:              make(chan struct{}, 1),
 		queueSem:              make(chan struct{}, maxQueueSize),
 		throttleDuration:      time.Duration(throttleMs) * time.Millisecond,
+		pacer:                 pacer,
 		cache:                 cache,
 		syncCache:             newSyncSnapshotCache(syncCacheTTL, defaultSyncCacheMaxEntries, defaultSyncCacheMaxBytes),
 		exePath:               cfg.ExePath,
@@ -275,7 +309,7 @@ func NewClient(cfg config.TallyConfig) *Client {
 		auditLogFile:          strings.TrimSpace(cfg.AuditLogFile),
 		strictAccountingRules: cfg.StrictAccountingRules,
 		logf:                  log.Printf,
-		runningCacheTTL:       5 * time.Second,
+		runningCacheTTL:       15 * time.Second,
 		idempotencyResults:    make(map[string]idempotencyEntry),
 		recentPosts:           make(map[string]time.Time),
 	}
@@ -398,6 +432,18 @@ func (c *Client) QueueStats() (length, capacity int) {
 // IsBusy returns true if a query is actively being processed by Tally.
 func (c *Client) IsBusy() bool {
 	return len(c.querySem) > 0
+}
+
+// PacerStats returns live anti-hang pacing, rate-limiting, and cooldown metrics.
+func (c *Client) PacerStats() PacerStats {
+	return c.pacer.Stats()
+}
+
+func (c *Client) markRunningState(running bool) {
+	c.runningMu.Lock()
+	c.runningCached = running
+	c.runningCheckedAt = time.Now()
+	c.runningMu.Unlock()
 }
 
 func (c *Client) setActiveOp(op string) {
@@ -526,13 +572,10 @@ func (c *Client) executeRawXMLWithMeta(ctx context.Context, xmlContent string, o
 	waitCtx, waitCancel := context.WithTimeout(ctx, reqTimeout)
 	select {
 	case c.querySem <- struct{}{}:
-		waitCancel()
 		metrics.QueueWait = time.Since(queueStart)
 		c.setActiveOp(opName)
 		defer func() {
-			if c.throttleDuration > 0 {
-				time.Sleep(c.throttleDuration)
-			}
+			waitCancel()
 			c.clearActiveOp()
 			<-c.querySem
 		}()
@@ -548,14 +591,45 @@ func (c *Client) executeRawXMLWithMeta(ctx context.Context, xmlContent string, o
 		return nil, metrics, c.makeQueueWaitError(cause, opName, opts.Params, queueWait, reportedTimeout)
 	}
 
+	// Step 2b: Apply lazy anti-hang pacing (min inter-query gap, adaptive UI breather, RPM limit,
+	// and post-timeout recovery pause) BEFORE dispatching to Tally while respecting ctx.Done().
+	if paceWait, paceErr := c.pacer.Wait(waitCtx); paceErr != nil {
+		metrics.QueueWait = time.Since(queueStart)
+		metrics.TotalTime = metrics.QueueWait
+		cause := paceErr
+		if ctx.Err() != nil {
+			cause = ctx.Err()
+		}
+		return nil, metrics, c.makeQueueWaitError(cause, opName, opts.Params, metrics.QueueWait, reportedTimeout)
+	} else if paceWait > 0 {
+		metrics.QueueWait = time.Since(queueStart)
+	}
+
 	// Step 3: Execute the HTTP request against Tally
+	httpStart := time.Now()
 	body, httpMetrics, err := c.doHTTPWithMeta(ctx, safeXML, opName, opts.Params, reqTimeout, metrics.QueueWait)
 	if err != nil && c.autoStart && isConnectionRefused(err) {
 		startRes, startErr := c.EnsureRunning(ctx, 30*time.Second)
 		if startErr == nil && startRes != nil && startRes.Connected {
+			httpStart = time.Now()
 			body, httpMetrics, err = c.doHTTPWithMeta(ctx, safeXML, opName, opts.Params, reqTimeout, metrics.QueueWait)
 		}
 	}
+	httpExecDur := time.Since(httpStart)
+
+	if err == nil {
+		c.pacer.RecordSuccess(httpExecDur)
+	} else {
+		var te *TallyError
+		if errors.As(err, &te) && te.Code == ErrCodeQueryTimeout {
+			consec, cooldown := c.pacer.RecordTimeout()
+			c.logPrintf("[WARN] tally_pacer timeout recovery pause engaged: consecutive_timeouts=%d cooldown_ms=%d op=%s url=%s",
+				consec, cooldown.Milliseconds(), opName, c.baseURL)
+		} else {
+			c.pacer.RecordFailure()
+		}
+	}
+
 	metrics.TallyTTFB = httpMetrics.TallyTTFB
 	metrics.BodyRead = httpMetrics.BodyRead
 	metrics.XMLBytes = httpMetrics.XMLBytes
@@ -655,6 +729,8 @@ func (c *Client) doHTTPWithMeta(ctx context.Context, xmlContent, opName, params 
 	}
 
 	req.Header.Set("Content-Type", "text/xml;charset=utf-8")
+	// Force Connection: close even if a custom transport is injected; TallyPrime stalls on HTTP keep-alive.
+	req.Close = true
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -675,6 +751,7 @@ func (c *Client) doHTTPWithMeta(ctx context.Context, xmlContent, opName, params 
 			isConnectionRefused(err)
 
 		if isDialFailure {
+			c.markRunningState(false)
 			dialReported := reportedTimeout
 			if c.dialTimeout > 0 && (dialReported == 0 || c.dialTimeout < dialReported) {
 				dialReported = c.dialTimeout
@@ -752,6 +829,7 @@ func (c *Client) doHTTPWithMeta(ctx context.Context, xmlContent, opName, params 
 		}
 	}
 	defer resp.Body.Close()
+	c.markRunningState(true)
 
 	headersAt := time.Now()
 	traceMu.Lock()

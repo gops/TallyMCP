@@ -160,6 +160,9 @@ func TestWriteDefaultConfigMatchesDefaultsAndNewEnvOverrides(t *testing.T) {
 	t.Setenv("TALLY_TIMEOUT_SECONDS", "45")
 	t.Setenv("TALLY_SYNC_TIMEOUT_SECONDS", "110")
 	t.Setenv("TALLY_SYNC_CACHE_TTL_SECONDS", "240")
+	t.Setenv("TALLY_MAX_RPM", "30")
+	t.Setenv("TALLY_ADAPTIVE_COOLDOWN_MAX_MS", "2500")
+	t.Setenv("TALLY_TIMEOUT_COOLDOWN_MS", "7000")
 
 	cfg2, _, err := config.Load(configPath)
 	if err != nil {
@@ -188,5 +191,14 @@ func TestWriteDefaultConfigMatchesDefaultsAndNewEnvOverrides(t *testing.T) {
 	}
 	if cfg2.Tally.SyncCacheTTLSeconds != 240 {
 		t.Errorf("expected SyncCacheTTLSeconds=240, got %d", cfg2.Tally.SyncCacheTTLSeconds)
+	}
+	if cfg2.Tally.MaxRequestsPerMinute != 30 {
+		t.Errorf("expected MaxRequestsPerMinute=30, got %d", cfg2.Tally.MaxRequestsPerMinute)
+	}
+	if cfg2.Tally.AdaptiveCooldownMaxMs != 2500 {
+		t.Errorf("expected AdaptiveCooldownMaxMs=2500, got %d", cfg2.Tally.AdaptiveCooldownMaxMs)
+	}
+	if cfg2.Tally.TimeoutCooldownMs != 7000 {
+		t.Errorf("expected TimeoutCooldownMs=7000, got %d", cfg2.Tally.TimeoutCooldownMs)
 	}
 }

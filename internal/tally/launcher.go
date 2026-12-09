@@ -152,6 +152,7 @@ func (c *Client) directPing(ctx context.Context) (*ServerStatus, error) {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "text/xml;charset=utf-8")
+	req.Close = true
 
 	resp, err := quickClient.Do(req)
 	if err != nil {
@@ -194,8 +195,8 @@ func (c *Client) directPing(ctx context.Context) (*ServerStatus, error) {
 }
 
 // IsRunning returns true if Tally is currently accepting HTTP queries.
-// Results are cached briefly (5s by default) so frequent /health polls do not
-// hammer Tally's single-threaded HTTP listener.
+// Results are cached (15s by default) and NEVER fire a parallel probe into Tally's
+// single-threaded XML server while a query is already in flight or during post-timeout recovery.
 func (c *Client) IsRunning(ctx context.Context) bool {
 	ttl := c.runningCacheTTL
 	if ttl > 0 {
@@ -208,14 +209,34 @@ func (c *Client) IsRunning(ctx context.Context) bool {
 		c.runningMu.Unlock()
 	}
 
+	// Never send a concurrent probe if Tally is currently executing a query or cooling down after a timeout.
+	if pStats := c.pacer.Stats(); pStats.ConsecutiveTimeouts > 0 && pStats.CooldownRemainingMs > 0 {
+		c.runningMu.Lock()
+		cached := c.runningCached
+		c.runningMu.Unlock()
+		return cached
+	}
+
+	select {
+	case c.querySem <- struct{}{}:
+		defer func() { <-c.querySem }()
+	default:
+		// Another query already holds Tally's single-flight lock; do NOT send a parallel ping.
+		c.runningMu.Lock()
+		hasCached := !c.runningCheckedAt.IsZero()
+		cached := c.runningCached
+		c.runningMu.Unlock()
+		if hasCached {
+			return cached
+		}
+		return true
+	}
+
 	status, err := c.directPing(ctx)
 	running := err == nil && status != nil && status.Connected
 
 	if ttl > 0 {
-		c.runningMu.Lock()
-		c.runningCached = running
-		c.runningCheckedAt = time.Now()
-		c.runningMu.Unlock()
+		c.markRunningState(running)
 	}
 	return running
 }
@@ -226,7 +247,7 @@ func (c *Client) WaitForReady(ctx context.Context, timeout time.Duration) (*Serv
 		timeout = 30 * time.Second
 	}
 	deadline := time.Now().Add(timeout)
-	ticker := time.NewTicker(500 * time.Millisecond)
+	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
 
 	for {

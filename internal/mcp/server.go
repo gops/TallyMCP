@@ -1056,9 +1056,11 @@ func (s *Server) RunSSEWithListener(ctx context.Context, listener net.Listener) 
 			"port":           port,
 			"tally_url":      s.tallyClient.BaseURL(),
 			"tally_running":  s.tallyClient.IsRunning(r.Context()),
+			"tally_busy":     s.tallyClient.IsBusy(),
 			"auto_start":     s.tallyClient.AutoStartEnabled(),
 			"queue_length":   qLen,
 			"queue_capacity": qCap,
+			"pacer":          s.tallyClient.PacerStats(),
 			"auth":           s.cfg.Auth.Enabled,
 			"timestamp":      time.Now().Format(time.RFC3339),
 		}

@@ -386,7 +386,7 @@ const syncLedgersTemplate = `<ENVELOPE>
           <COLLECTION NAME="SyncLedgerColl" ISMODIFY="No" ISFIXED="No">
             <TYPE>Ledger</TYPE>
             {{if gt .SinceAlterID 0}}<FILTER>SyncAlterFilter</FILTER>{{end}}
-            <FETCH>Name, Parent, GUID, AlterID, OpeningBalance, ClosingBalance, LedgerPhone, LedgerMobile, Email, LedgerContact, CountryName, LedgerStateName, PriorStateName, Pincode, PartyGSTIN, GSTRegistrationType, IncomeTaxNumber, IsBillWiseOn, BillCreditPeriod, CreditLimit, Address, LedGSTRegDetails.*, BillAllocations.*</FETCH>
+            <FETCH>Name, Parent, GUID, AlterID, OpeningBalance, ClosingBalance, LedgerPhone, LedgerMobile, Email, LedgerContact, CountryName, LedgerStateName, PriorStateName, Pincode, PartyGSTIN, GSTRegistrationType, IncomeTaxNumber, IsBillWiseOn, BillCreditPeriod, CreditLimit, Address, LedGSTRegDetails.ApplicableFrom, LedGSTRegDetails.GSTRegistrationType, LedGSTRegDetails.GSTIN, LedGSTRegDetails.State, BillAllocations.Name, BillAllocations.BillType, BillAllocations.Amount</FETCH>
           </COLLECTION>
           {{if gt .SinceAlterID 0}}<SYSTEM TYPE="Formulae" NAME="SyncAlterFilter">$$Number:$AlterID &gt; {{.SinceAlterID}}</SYSTEM>{{end}}
         </TDLMESSAGE>
@@ -555,6 +555,10 @@ func (c *Client) FetchSyncDelta(ctx context.Context, opts SyncDeltaOptions) (*Sy
 			c.logSyncDeltaMetrics(opts, cleanFrom, cleanTo, offset, limit, execMetrics{}, snap.totalCount, resp.Returned, true, nil)
 			return resp, nil
 		}
+	}
+
+	if ent == "vouchers" && opts.SinceAlterID == 0 && cleanFrom == "" && cleanTo == "" {
+		c.logPrintf("[WARN] tally_sync_delta unbounded voucher export requested (company=%q since_alter_id=0 from_date= to_date=); pass from_date/to_date or since_alter_id to avoid hanging TallyPrime", company)
 	}
 
 	xmlQuery, err := BuildSyncDeltaXML(opts)

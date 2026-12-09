@@ -42,6 +42,16 @@ tally:
   # Snapshot cache TTL in seconds for paginated tally_sync_delta calls
   sync_cache_ttl_seconds: 180
 
+  # Anti-hang pacing & rate limiting (keeps TallyPrime's single-threaded Windows UI responsive)
+  # Minimum cooldown in milliseconds between consecutive queries to Tally
+  throttle_ms: 200
+  # Maximum sustained requests to Tally per minute (0 disables)
+  max_requests_per_minute: 60
+  # Maximum adaptive UI-breathing pause after slow queries (25% of query duration, capped here)
+  adaptive_cooldown_max_ms: 3000
+  # Recovery pause after a query timeout so Tally finishes unwinding the aborted TDL query
+  timeout_cooldown_ms: 5000
+
   # Specific company name (leave empty to query whichever company is currently open in Tally)
   default_company: ""
 

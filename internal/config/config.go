@@ -63,10 +63,19 @@ type TallyConfig struct {
 	DefaultCompany string `yaml:"default_company"`
 	// MaxQueueSize buffers incoming queries to prevent overloading Tally (default: 100).
 	MaxQueueSize int `yaml:"max_queue_size"`
-	// ThrottleMs is a small cooldown period between queries in milliseconds (default: 15).
+	// ThrottleMs is the minimum cooldown period between consecutive Tally queries in milliseconds (default: 200).
+	// Keeps TallyPrime's single-threaded Windows UI responsive during bursts.
 	ThrottleMs int `yaml:"throttle_ms"`
-	// DisableThrottle explicitly disables inter-query throttling (e.g. when throttle_ms is 0).
+	// DisableThrottle explicitly disables inter-query throttling and adaptive pacing (e.g. when throttle_ms is 0).
 	DisableThrottle bool `yaml:"disable_throttle"`
+	// MaxRequestsPerMinute caps sustained outbound requests to Tally per 60s window (default: 60; 0 disables).
+	MaxRequestsPerMinute int `yaml:"max_requests_per_minute"`
+	// DisableRateLimit explicitly disables the per-minute rate limiter (e.g. when max_requests_per_minute is 0).
+	DisableRateLimit bool `yaml:"disable_rate_limit"`
+	// AdaptiveCooldownMaxMs caps the proportional UI-breathing pause added after slow Tally queries (default: 3000ms).
+	AdaptiveCooldownMaxMs int `yaml:"adaptive_cooldown_max_ms"`
+	// TimeoutCooldownMs is the recovery pause applied after a TALLY_QUERY_TIMEOUT so Tally finishes unwinding the aborted query (default: 5000ms).
+	TimeoutCooldownMs int `yaml:"timeout_cooldown_ms"`
 	// CacheTTLSeconds is the TTL for master data in-memory cache in seconds (default: 120).
 	CacheTTLSeconds int `yaml:"cache_ttl_seconds"`
 	// DisableCache explicitly disables the in-memory master data cache (e.g. when cache_ttl_seconds is 0).
@@ -127,9 +136,12 @@ func DefaultConfig() *Config {
 			SyncTimeoutSeconds:  120,
 			SyncCacheTTLSeconds: 180,
 			DefaultCompany:      "",
-			MaxQueueSize:        100,
-			ThrottleMs:          15,
-			CacheTTLSeconds:     120,
+			MaxQueueSize:          100,
+			ThrottleMs:            200,
+			MaxRequestsPerMinute:  60,
+			AdaptiveCooldownMaxMs: 3000,
+			TimeoutCooldownMs:     5000,
+			CacheTTLSeconds:       120,
 			ExePath:             "",
 			AutoStart:           false,
 		},
@@ -188,6 +200,9 @@ func Load(configPath string) (*Config, string, error) {
 			// Preserve explicit 0 values from YAML instead of falling back to defaults.
 			if cfg.Tally.ThrottleMs == 0 {
 				cfg.Tally.DisableThrottle = true
+			}
+			if cfg.Tally.MaxRequestsPerMinute == 0 {
+				cfg.Tally.DisableRateLimit = true
 			}
 			if cfg.Tally.CacheTTLSeconds == 0 {
 				cfg.Tally.DisableCache = true
@@ -266,9 +281,25 @@ func applyEnvOverrides(cfg *Config) {
 		}
 	}
 	if val := os.Getenv("TALLY_THROTTLE_MS"); val != "" {
-		if n, err := strconv.Atoi(val); err == nil && n >= 0 {
+		if n, err := strconv.Atoi(strings.TrimSpace(val)); err == nil && n >= 0 {
 			cfg.Tally.ThrottleMs = n
 			cfg.Tally.DisableThrottle = (n == 0)
+		}
+	}
+	if val := os.Getenv("TALLY_MAX_RPM"); val != "" {
+		if n, err := strconv.Atoi(strings.TrimSpace(val)); err == nil && n >= 0 {
+			cfg.Tally.MaxRequestsPerMinute = n
+			cfg.Tally.DisableRateLimit = (n == 0)
+		}
+	}
+	if val := os.Getenv("TALLY_ADAPTIVE_COOLDOWN_MAX_MS"); val != "" {
+		if n, err := strconv.Atoi(strings.TrimSpace(val)); err == nil && n >= 0 {
+			cfg.Tally.AdaptiveCooldownMaxMs = n
+		}
+	}
+	if val := os.Getenv("TALLY_TIMEOUT_COOLDOWN_MS"); val != "" {
+		if n, err := strconv.Atoi(strings.TrimSpace(val)); err == nil && n >= 0 {
+			cfg.Tally.TimeoutCooldownMs = n
 		}
 	}
 	if val := os.Getenv("TALLY_CACHE_TTL_SECONDS"); val != "" {
@@ -356,8 +387,14 @@ tally:
   default_company: ""
   # Maximum number of incoming queries to buffer when Tally is busy (prevents overload)
   max_queue_size: 100
-  # Throttle cooldown in milliseconds between queries (ensures no parallel queries)
-  throttle_ms: 15
+  # Minimum cooldown in milliseconds between consecutive queries (keeps TallyPrime's UI responsive)
+  throttle_ms: 200
+  # Sustained rate limit: max outbound queries to Tally per minute (0 disables)
+  max_requests_per_minute: 60
+  # Max adaptive UI-breathing cooldown in milliseconds after slow queries (25% of query time, capped here)
+  adaptive_cooldown_max_ms: 3000
+  # Recovery cooldown in milliseconds after a query timeout so Tally finishes unwinding the aborted query
+  timeout_cooldown_ms: 5000
   # In-memory cache TTL for master data in seconds (instant sub-millisecond repeated queries)
   cache_ttl_seconds: 120
   # Optional path to tally.exe / TallyPrime executable (e.g. "C:\\Program Files\\TallyPrime\\tally.exe")
