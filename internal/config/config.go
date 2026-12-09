@@ -43,6 +43,8 @@ type ServerConfig struct {
 	PayloadFormat string `yaml:"payload_format"`
 	// ReadOnly blocks mutating MCP operations (e.g. tally_create_ledger, tally_create_voucher).
 	ReadOnly bool `yaml:"read_only"`
+	// DisableMDNS disables ZeroConf / mDNS (_tally-mcp._tcp) LAN discovery advertisement.
+	DisableMDNS bool `yaml:"disable_mdns"`
 }
 
 // TallyConfig defines connection details to Tally ERP 9 / TallyPrime.
@@ -214,6 +216,10 @@ func applyEnvOverrides(cfg *Config) {
 		valLower := strings.ToLower(strings.TrimSpace(val))
 		cfg.Server.ReadOnly = valLower == "true" || valLower == "1" || valLower == "yes" || valLower == "on"
 	}
+	if val := os.Getenv("TALLY_MCP_DISABLE_MDNS"); val != "" {
+		valLower := strings.ToLower(strings.TrimSpace(val))
+		cfg.Server.DisableMDNS = valLower == "true" || valLower == "1" || valLower == "yes" || valLower == "on"
+	}
 	if val := os.Getenv("TALLY_MCP_API_KEY"); val != "" {
 		cfg.Auth.APIKey = val
 		cfg.Auth.Enabled = true
@@ -302,6 +308,8 @@ server:
   payload_format: "toon"
   # Read-only mode: blocks mutating MCP tools (e.g. tally_create_ledger, tally_create_voucher)
   read_only: false
+  # Disable mDNS / ZeroConf (_tally-mcp._tcp) LAN auto-discovery advertisement
+  disable_mdns: false
 
 tally:
   # HTTP address of Tally ERP 9 or TallyPrime

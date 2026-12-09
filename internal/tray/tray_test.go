@@ -65,3 +65,15 @@ func TestFormatRelayMenuStatus(t *testing.T) {
 		})
 	}
 }
+
+func TestFormatLoginPrimaryLabel(t *testing.T) {
+	if got := FormatLoginPrimaryLabel(nil); got != "🔐 Log in to 1erp.work..." {
+		t.Errorf("FormatLoginPrimaryLabel(nil) = %q", got)
+	}
+	if got := FormatLoginPrimaryLabel(&BrowserOption{ID: "chrome", Name: "Google Chrome"}); got != "🔐 Log in to 1erp.work (Google Chrome)..." {
+		t.Errorf("FormatLoginPrimaryLabel(chrome) = %q", got)
+	}
+	if got := FormatLoginPrimaryLabel(&BrowserOption{ID: "edge", Name: "Microsoft Edge"}); got != "🔐 Log in to 1erp.work (Microsoft Edge)..." {
+		t.Errorf("FormatLoginPrimaryLabel(edge) = %q", got)
+	}
+}

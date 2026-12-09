@@ -202,8 +202,24 @@ func DeleteCredentials(path string) error {
 	return nil
 }
 
+// BrowserLoginOptions customizes how the OAuth2 + PKCE authorization URL is opened or shared.
+type BrowserLoginOptions struct {
+	// OpenURL overrides how the generated authorization URL is delivered (e.g. opening in a
+	// specific browser or copying to clipboard without launching any browser).
+	// If nil, the default browser launcher is used (last active browser on Windows, else OS default).
+	// If non-nil and it returns an error, LoginWithBrowserOptions aborts immediately and returns that error.
+	OpenURL func(authURL string) error
+	// OnAuthURLReady is invoked with the generated authorization URL right before OpenURL.
+	OnAuthURLReady func(authURL string)
+}
+
 // LoginWithBrowser performs an OAuth2 + PKCE (S256) login via the user's browser on 1erp.work.
 func LoginWithBrowser(ctx context.Context, serverURL, credsPath string) (*Credentials, error) {
+	return LoginWithBrowserOptions(ctx, serverURL, credsPath, BrowserLoginOptions{})
+}
+
+// LoginWithBrowserOptions performs an OAuth2 + PKCE (S256) login with custom URL delivery options.
+func LoginWithBrowserOptions(ctx context.Context, serverURL, credsPath string, opts BrowserLoginOptions) (*Credentials, error) {
 	cleanServer, err := ValidateServerURL(serverURL)
 	if err != nil {
 		return nil, err
@@ -304,7 +320,15 @@ func LoginWithBrowser(ctx context.Context, serverURL, credsPath string) (*Creden
 		url.QueryEscape(deviceName),
 	)
 
-	if err := openBrowser(authURL); err != nil {
+	if opts.OnAuthURLReady != nil {
+		opts.OnAuthURLReady(authURL)
+	}
+
+	if opts.OpenURL != nil {
+		if err := opts.OpenURL(authURL); err != nil {
+			return nil, err
+		}
+	} else if err := openBrowser(authURL); err != nil {
 		fmt.Printf("\nOpen this URL in your browser to log in to 1erp.work:\n%s\n\n", authURL)
 	}
 

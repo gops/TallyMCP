@@ -16,6 +16,7 @@ import (
 
 	"tally-mcp/internal/config"
 	mcppkg "tally-mcp/internal/mcp"
+	"tally-mcp/internal/mdns"
 	"tally-mcp/internal/tally"
 )
 
@@ -64,6 +65,16 @@ func TestStreamableHTTPEndpoint(t *testing.T) {
 		}
 	}))
 	srv := mcppkg.NewServer(cfg, tallyClient, "v1.0.8")
+	srv.SetMDNSStatusProvider(func() mdns.Status {
+		return mdns.Status{
+			Enabled:  true,
+			Active:   true,
+			Service:  mdns.ServiceType,
+			Domain:   mdns.Domain,
+			Instance: "TallyMCP-TEST-HOST",
+			Port:     port,
+		}
+	})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -106,6 +117,14 @@ func TestStreamableHTTPEndpoint(t *testing.T) {
 
 		if _, ok := body["queue_capacity"]; !ok {
 			t.Errorf("expected queue_capacity in health check")
+		}
+
+		mdnsInfo, ok := body["mdns"].(map[string]any)
+		if !ok {
+			t.Fatalf("expected 'mdns' object in /health response, got: %v", body["mdns"])
+		}
+		if mdnsInfo["enabled"] != true || mdnsInfo["service"] != "_tally-mcp._tcp" || mdnsInfo["instance"] != "TallyMCP-TEST-HOST" {
+			t.Errorf("unexpected mdns info in /health: %v", mdnsInfo)
 		}
 	})
 

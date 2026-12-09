@@ -20,6 +20,7 @@ import (
 
 	"tally-mcp/internal/auth"
 	"tally-mcp/internal/config"
+	"tally-mcp/internal/mdns"
 	"tally-mcp/internal/relay"
 	"tally-mcp/internal/tally"
 	"tally-mcp/internal/updater"
@@ -35,6 +36,7 @@ type Server struct {
 	activePort      int
 	updaterStatusFn func() updater.AutoStatus
 	relayStatusFn   func() relay.StatusSnapshot
+	mdnsStatusFn    func() mdns.Status
 	mu              sync.Mutex
 }
 
@@ -75,6 +77,27 @@ func (s *Server) getRelayStatus() *relay.StatusSnapshot {
 	}
 	st := fn()
 	return &st
+}
+
+// SetMDNSStatusProvider wires live mDNS / ZeroConf advertisement status into /health.
+func (s *Server) SetMDNSStatusProvider(fn func() mdns.Status) {
+	s.mu.Lock()
+	s.mdnsStatusFn = fn
+	s.mu.Unlock()
+}
+
+func (s *Server) getMDNSStatus() mdns.Status {
+	s.mu.Lock()
+	fn := s.mdnsStatusFn
+	s.mu.Unlock()
+	if fn == nil {
+		return mdns.Status{
+			Enabled: false,
+			Service: mdns.ServiceType,
+			Domain:  mdns.Domain,
+		}
+	}
+	return fn()
 }
 
 // ActivePort returns the currently bound network port.
@@ -919,6 +942,7 @@ func (s *Server) RunStdio(ctx context.Context) error {
 					"allow_writes": rel.AllowWrites,
 				}
 			}
+			resp["mdns"] = s.getMDNSStatus()
 			_ = json.NewEncoder(w).Encode(resp)
 		})
 
@@ -1026,6 +1050,7 @@ func (s *Server) RunSSEWithListener(ctx context.Context, listener net.Listener) 
 				"allow_writes": rel.AllowWrites,
 			}
 		}
+		resp["mdns"] = s.getMDNSStatus()
 		_ = json.NewEncoder(w).Encode(resp)
 	})
 

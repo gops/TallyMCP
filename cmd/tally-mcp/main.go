@@ -18,6 +18,7 @@ import (
 
 	"tally-mcp/internal/config"
 	"tally-mcp/internal/mcp"
+	"tally-mcp/internal/mdns"
 	"tally-mcp/internal/relay"
 	"tally-mcp/internal/tally"
 	"tally-mcp/internal/tray"
@@ -56,6 +57,7 @@ func main() {
 	tallyPathFlag := flag.String("tally-path", "", "Path to tally.exe executable (e.g. C:\\Program Files\\TallyPrime\\tally.exe)")
 	startTallyFlag := flag.Bool("start-tally", false, "Start Tally immediately if not running and exit")
 	readOnlyFlag := flag.Bool("read-only", false, "Disable mutating MCP operations (tally_create_ledger, tally_create_voucher, etc.)")
+	disableMDNSFlag := flag.Bool("disable-mdns", false, "Disable mDNS / ZeroConf (_tally-mcp._tcp) LAN discovery advertisement")
 	login1ERPFlag := flag.Bool("1erp-login", false, "Log in to 1erp.work via browser (or with --1erp-token) to enable cloud relay")
 	token1ERPFlag := flag.String("1erp-token", "", "Authenticate to 1erp.work using a device/API token (headless mode)")
 	logout1ERPFlag := flag.Bool("1erp-logout", false, "Log out from 1erp.work and remove saved relay credentials")
@@ -172,6 +174,9 @@ func main() {
 	}
 	if *readOnlyFlag {
 		cfg.Server.ReadOnly = true
+	}
+	if *disableMDNSFlag {
+		cfg.Server.DisableMDNS = true
 	}
 	if *url1ERPFlag != "" {
 		cfg.Relay.ServerURL = strings.TrimRight(*url1ERPFlag, "/")
@@ -322,6 +327,7 @@ func main() {
 		activePort   int
 		portChanged  bool
 		originalPort int
+		mdnsAdv      *mdns.Advertiser
 	)
 
 	if cfg.Server.Transport != "stdio" {
@@ -332,6 +338,13 @@ func main() {
 		if err != nil {
 			log.Fatalf("[FATAL] Failed to bind network port: %v", err)
 		}
+
+		mdnsAdv = mdns.Start(mdns.Config{
+			Enabled: !cfg.Server.DisableMDNS,
+			Port:    activePort,
+			Version: Version,
+		})
+		defer mdnsAdv.Shutdown()
 
 		printBanner(cfg, configPath, activePort, portChanged, originalPort)
 	}
@@ -375,6 +388,14 @@ func main() {
 	// Step 7: Handle OS signals for graceful shutdown
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+
+	if mdnsAdv != nil {
+		srv.SetMDNSStatusProvider(mdnsAdv.Status)
+		go func() {
+			<-ctx.Done()
+			mdnsAdv.Shutdown()
+		}()
+	}
 
 	var restartRequested atomic.Bool
 
@@ -504,8 +525,31 @@ func main() {
 			}
 			return res
 		},
-		On1ERPLogin: func(c context.Context) (string, bool, error) {
-			creds, err := relay.LoginWithBrowser(c, cfg.Relay.ServerURL, cfg.Relay.CredentialsFile)
+		On1ERPLogin: func(c context.Context, req tray.LoginRequest) (string, bool, error) {
+			opts := relay.BrowserLoginOptions{
+				OnAuthURLReady: req.OnURLReady,
+				OpenURL: func(authURL string) error {
+					var err error
+					switch req.Mode {
+					case tray.LoginModeCopyURL:
+						err = relay.CopyToClipboard(authURL)
+					case tray.LoginModeDefaultBrowser:
+						err = relay.OpenURLInDefaultBrowser(authURL)
+					case tray.LoginModeSpecificBrowser:
+						err = relay.OpenURLInBrowser(authURL, req.BrowserPath)
+					default: // LoginModeLastBrowser
+						err = relay.OpenURLInBrowser(authURL, req.BrowserPath)
+					}
+					if err != nil {
+						return err
+					}
+					if req.OnDispatched != nil {
+						req.OnDispatched()
+					}
+					return nil
+				},
+			}
+			creds, err := relay.LoginWithBrowserOptions(c, cfg.Relay.ServerURL, cfg.Relay.CredentialsFile, opts)
 			if err != nil {
 				return "", false, err
 			}
@@ -514,6 +558,27 @@ func main() {
 			}
 			return creds.UserEmail, cfg.Relay.Enabled, nil
 		},
+		ListBrowsers: func() (*tray.BrowserOption, []tray.BrowserOption) {
+			var lastOpt *tray.BrowserOption
+			if last := relay.DetectLastActiveBrowser(); last != nil {
+				lastOpt = &tray.BrowserOption{
+					ID:   last.ID,
+					Name: last.Name,
+					Path: last.Path,
+				}
+			}
+			installed := relay.DetectInstalledBrowsers()
+			opts := make([]tray.BrowserOption, 0, len(installed))
+			for _, b := range installed {
+				opts = append(opts, tray.BrowserOption{
+					ID:   b.ID,
+					Name: b.Name,
+					Path: b.Path,
+				})
+			}
+			return lastOpt, opts
+		},
+		CopyToClipboard: relay.CopyToClipboard,
 		On1ERPLogout: func(c context.Context) error {
 			relayClient.Stop()
 			err := relay.Logout(c, cfg.Relay.CredentialsFile)

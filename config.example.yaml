@@ -20,6 +20,9 @@ server:
   # Read-only mode: blocks mutating MCP tools (e.g. tally_create_ledger, tally_create_voucher)
   read_only: false
 
+  # Disable mDNS / ZeroConf (_tally-mcp._tcp) LAN auto-discovery advertisement
+  disable_mdns: false
+
 tally:
   # HTTP address where Tally ERP 9 or TallyPrime is running.
   # To enable in Tally:

@@ -106,10 +106,14 @@ func TestConfigZeroValuesAndSecurityFlags(t *testing.T) {
 	t.Setenv("TALLY_CACHE_TTL_SECONDS", "0")
 	t.Setenv("TALLY_MCP_READ_ONLY", "true")
 	t.Setenv("TALLY_MCP_DISABLE_QUERY_TOKEN", "true")
+	t.Setenv("TALLY_MCP_DISABLE_MDNS", "true")
 
 	cfg, _, err := config.Load(configPath)
 	if err != nil {
 		t.Fatalf("failed to load config: %v", err)
+	}
+	if !cfg.Server.DisableMDNS {
+		t.Errorf("expected DisableMDNS=true from TALLY_MCP_DISABLE_MDNS")
 	}
 
 	if cfg.Tally.ThrottleMs != 0 || !cfg.Tally.DisableThrottle {

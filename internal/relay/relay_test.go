@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -393,5 +394,128 @@ func TestClientStartStopAndMarkLoggedOutLifecycle(t *testing.T) {
 	c.MarkLoggedOut()
 	if st := c.Status(); st.State != StateAuthRequired || st.LoggedIn || st.UserEmail != "" || st.DeviceID != "" {
 		t.Fatalf("expected clean auth_required state after MarkLoggedOut, got %+v", st)
+	}
+}
+
+func TestMatchKnownBrowserExeAndValidateBrowserURL(t *testing.T) {
+	cases := []struct {
+		path   string
+		wantID string
+		wantOK bool
+	}{
+		{`C:\Program Files\Google\Chrome\Application\chrome.exe`, "chrome", true},
+		{`C:\Program Files (x86)\Microsoft\Edge\Application\MSEDGE.EXE`, "edge", true},
+		{`C:\Program Files\Mozilla Firefox\firefox.exe`, "firefox", true},
+		{`C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe`, "brave", true},
+		{`C:\Users\me\AppData\Local\Programs\Opera\opera.exe`, "opera", true},
+		{`C:\Program Files\Microsoft\EdgeWebView\Application\msedgewebview2.exe`, "", false},
+		{`C:\Windows\explorer.exe`, "", false},
+		{"", "", false},
+	}
+	for _, tc := range cases {
+		got, ok := MatchKnownBrowserExe(tc.path)
+		if ok != tc.wantOK || got.ID != tc.wantID {
+			t.Errorf("MatchKnownBrowserExe(%q) = (%+v, %v), want id=%q ok=%v", tc.path, got, ok, tc.wantID, tc.wantOK)
+		}
+	}
+
+	if _, err := ValidateBrowserURL("https://1erp.work/tally-relay/authorize?state=abc"); err != nil {
+		t.Errorf("expected valid https URL, got %v", err)
+	}
+	for _, bad := range []string{"javascript:alert(1)", "file:///C:/Windows/calc.exe", "cmd.exe /c dir", "ftp://1erp.work"} {
+		if _, err := ValidateBrowserURL(bad); err == nil {
+			t.Errorf("expected error for unsafe URL %q", bad)
+		}
+	}
+
+	merged := MergeBrowsers(
+		&BrowserInfo{ID: "chrome", Name: "Google Chrome", Path: `D:\Portable\chrome.exe`},
+		[]BrowserInfo{
+			{ID: "chrome", Name: "Google Chrome", Path: `C:\Program Files\Google\Chrome\Application\chrome.exe`},
+			{ID: "edge", Name: "Microsoft Edge", Path: `C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`},
+		},
+	)
+	if len(merged) != 2 {
+		t.Fatalf("expected 2 deduplicated browsers, got %+v", merged)
+	}
+	mergedWithExtra := MergeBrowsers(
+		&BrowserInfo{ID: "brave", Name: "Brave", Path: `D:\Portable\brave.exe`},
+		merged,
+	)
+	if len(mergedWithExtra) != 3 || mergedWithExtra[2].ID != "brave" {
+		t.Fatalf("expected lastActive browser appended when missing from installed list, got %+v", mergedWithExtra)
+	}
+}
+
+func TestLoginWithBrowserOptions_CustomOpenURLAndAbortOnError(t *testing.T) {
+	// Mock 1erp.work OAuth token exchange endpoint
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/tally-relay/token" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		var req map[string]string
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req["code"] != "test-auth-code" || req["code_verifier"] == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token":  "oauth-access-123",
+			"refresh_token": "oauth-refresh-456",
+			"token_type":    "Bearer",
+			"expires_in":    3600,
+			"tenant_id":     "tenant-7",
+			"user_email":    "alice@acme.in",
+		})
+	}))
+	defer srv.Close()
+
+	tmpDir := t.TempDir()
+	credsPath := filepath.Join(tmpDir, "creds.json")
+
+	// 1. OpenURL failure aborts immediately without waiting for timeout
+	wantErr := errors.New("clipboard unavailable")
+	_, err := LoginWithBrowserOptions(context.Background(), srv.URL, credsPath, BrowserLoginOptions{
+		OpenURL: func(authURL string) error {
+			return wantErr
+		},
+	})
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("expected %v, got %v", wantErr, err)
+	}
+
+	// 2. Successful manual/copy-URL flow: OnAuthURLReady receives URL and OpenURL triggers callback
+	var capturedReadyURL string
+	creds, err := LoginWithBrowserOptions(context.Background(), srv.URL, credsPath, BrowserLoginOptions{
+		OnAuthURLReady: func(authURL string) {
+			capturedReadyURL = authURL
+		},
+		OpenURL: func(authURL string) error {
+			parsed, parseErr := url.Parse(authURL)
+			if parseErr != nil {
+				return parseErr
+			}
+			q := parsed.Query()
+			redirectURI := q.Get("redirect_uri")
+			state := q.Get("state")
+			go func() {
+				cbURL := redirectURI + "?code=test-auth-code&state=" + url.QueryEscape(state)
+				resp, getErr := http.Get(cbURL)
+				if getErr == nil {
+					_ = resp.Body.Close()
+				}
+			}()
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("LoginWithBrowserOptions failed: %v", err)
+	}
+	if capturedReadyURL == "" || !strings.Contains(capturedReadyURL, "/tally-relay/authorize?") {
+		t.Fatalf("unexpected OnAuthURLReady URL: %q", capturedReadyURL)
+	}
+	if creds.UserEmail != "alice@acme.in" || creds.AccessToken != "oauth-access-123" {
+		t.Fatalf("unexpected credentials: %+v", creds)
 	}
 }

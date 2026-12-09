@@ -80,6 +80,7 @@ const (
 	MF_DISABLED     = 0x00000002
 	MF_CHECKED      = 0x00000008
 	MF_UNCHECKED    = 0x00000000
+	MF_POPUP        = 0x00000010
 
 	TPM_BOTTOMALIGN = 0x0020
 	TPM_LEFTALIGN   = 0x0000
@@ -110,9 +111,15 @@ const (
 	idCheckUpdate     = 2008
 	idExit            = 2009
 	idStartTally      = 2010
-	id1ERPStatus      = 2011
-	id1ERPLogin       = 2012
-	id1ERPLogout      = 2013
+	id1ERPStatus       = 2011
+	id1ERPLogin        = 2012
+	id1ERPLogout       = 2013
+	id1ERPLoginCopy    = 2014
+	id1ERPLoginDefault = 2015
+	id1ERPCopyActive   = 2016
+	id1ERPCancelLogin  = 2017
+	id1ERPBrowserBase  = 2100
+	id1ERPBrowserMax   = 2120
 )
 
 type wndClassExW struct {
@@ -170,6 +177,12 @@ var (
 	currentNID          notifyIconDataW
 	trayMu              sync.Mutex
 	login1ERPInProgress atomic.Bool
+	login1ERPMu         sync.Mutex
+	login1ERPActiveURL  string
+	login1ERPCancel     context.CancelFunc
+	login1ERPCancelled  atomic.Bool
+	menuBrowsers        []BrowserOption
+	menuLastBrowser     *BrowserOption
 )
 
 // AttachParentConsole attaches to the parent console if started from Command Prompt or PowerShell.
@@ -378,18 +391,92 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 
 				relayStatusText, _ := syscall.UTF16PtrFromString(FormatRelayMenuStatus(relayStatus, loginBusy))
 				procAppendMenuW.Call(hMenu, MF_STRING|MF_DISABLED|MF_GRAYED, id1ERPStatus, uintptr(unsafe.Pointer(relayStatusText)))
+				runtime.KeepAlive(relayStatusText)
 
 				if loginBusy {
-					busyText, _ := syscall.UTF16PtrFromString("⏳ Logging in to 1erp.work...")
-					procAppendMenuW.Call(hMenu, MF_STRING|MF_DISABLED|MF_GRAYED, id1ERPLogin, uintptr(unsafe.Pointer(busyText)))
+					login1ERPMu.Lock()
+					activeURL := login1ERPActiveURL
+					login1ERPMu.Unlock()
+
+					if activeURL != "" && cfg.CopyToClipboard != nil {
+						copyActiveText, _ := syscall.UTF16PtrFromString("📋 Copy Active 1erp.work Login URL")
+						procAppendMenuW.Call(hMenu, MF_STRING, id1ERPCopyActive, uintptr(unsafe.Pointer(copyActiveText)))
+						runtime.KeepAlive(copyActiveText)
+					} else {
+						busyText, _ := syscall.UTF16PtrFromString("⏳ Logging in to 1erp.work...")
+						procAppendMenuW.Call(hMenu, MF_STRING|MF_DISABLED|MF_GRAYED, id1ERPLogin, uintptr(unsafe.Pointer(busyText)))
+						runtime.KeepAlive(busyText)
+					}
+
+					cancelText, _ := syscall.UTF16PtrFromString("✖️ Cancel 1erp.work Login")
+					procAppendMenuW.Call(hMenu, MF_STRING, id1ERPCancelLogin, uintptr(unsafe.Pointer(cancelText)))
+					runtime.KeepAlive(cancelText)
 				} else if relayStatus.LoggedIn {
 					if cfg.On1ERPLogout != nil {
 						logoutText, _ := syscall.UTF16PtrFromString("🚪 Log out from 1erp.work")
 						procAppendMenuW.Call(hMenu, MF_STRING, id1ERPLogout, uintptr(unsafe.Pointer(logoutText)))
+						runtime.KeepAlive(logoutText)
 					}
 				} else if cfg.On1ERPLogin != nil {
-					loginText, _ := syscall.UTF16PtrFromString("🔐 Log in to 1erp.work...")
+					var (
+						lastActive *BrowserOption
+						installed  []BrowserOption
+					)
+					if cfg.ListBrowsers != nil {
+						lastActive, installed = cfg.ListBrowsers()
+					}
+					maxBrowsers := id1ERPBrowserMax - id1ERPBrowserBase
+					if len(installed) > maxBrowsers {
+						installed = installed[:maxBrowsers]
+					}
+					trayMu.Lock()
+					menuLastBrowser = lastActive
+					menuBrowsers = append([]BrowserOption(nil), installed...)
+					trayMu.Unlock()
+
+					loginText, _ := syscall.UTF16PtrFromString(FormatLoginPrimaryLabel(lastActive))
 					procAppendMenuW.Call(hMenu, MF_STRING, id1ERPLogin, uintptr(unsafe.Pointer(loginText)))
+					runtime.KeepAlive(loginText)
+
+					if cfg.CopyToClipboard != nil {
+						copyURLText, _ := syscall.UTF16PtrFromString("📋 Copy 1erp.work Login URL")
+						procAppendMenuW.Call(hMenu, MF_STRING, id1ERPLoginCopy, uintptr(unsafe.Pointer(copyURLText)))
+						runtime.KeepAlive(copyURLText)
+					}
+
+					// Submenu: choose a specific browser (Chrome, Edge, Firefox, etc.), system default, or copy URL
+					hBrowserMenu, _, _ := procCreatePopupMenu.Call()
+					if hBrowserMenu != 0 {
+						if lastActive != nil && lastActive.Name != "" {
+							lastItemText, _ := syscall.UTF16PtrFromString(fmt.Sprintf("⭐ Last Used Browser (%s)", lastActive.Name))
+							procAppendMenuW.Call(hBrowserMenu, MF_STRING, id1ERPLogin, uintptr(unsafe.Pointer(lastItemText)))
+							runtime.KeepAlive(lastItemText)
+							procAppendMenuW.Call(hBrowserMenu, MF_SEPARATOR, 0, 0)
+						}
+						for i, b := range installed {
+							bText, _ := syscall.UTF16PtrFromString(fmt.Sprintf("Open in %s", b.Name))
+							procAppendMenuW.Call(hBrowserMenu, MF_STRING, uintptr(id1ERPBrowserBase+i), uintptr(unsafe.Pointer(bText)))
+							runtime.KeepAlive(bText)
+						}
+						if len(installed) > 0 {
+							procAppendMenuW.Call(hBrowserMenu, MF_SEPARATOR, 0, 0)
+						}
+						defText, _ := syscall.UTF16PtrFromString("🖥️ System Default Browser")
+						procAppendMenuW.Call(hBrowserMenu, MF_STRING, id1ERPLoginDefault, uintptr(unsafe.Pointer(defText)))
+						runtime.KeepAlive(defText)
+
+						if cfg.CopyToClipboard != nil {
+							copySubText, _ := syscall.UTF16PtrFromString("📋 Copy Login URL (Manual)")
+							procAppendMenuW.Call(hBrowserMenu, MF_STRING, id1ERPLoginCopy, uintptr(unsafe.Pointer(copySubText)))
+							runtime.KeepAlive(copySubText)
+						}
+
+						subTitle, _ := syscall.UTF16PtrFromString("🌐 Log in via Browser")
+						if r, _, _ := procAppendMenuW.Call(hMenu, MF_POPUP, hBrowserMenu, uintptr(unsafe.Pointer(subTitle))); r == 0 {
+							procDestroyMenu.Call(hBrowserMenu)
+						}
+						runtime.KeepAlive(subTitle)
+					}
 				}
 			}
 
@@ -472,42 +559,56 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 			}()
 
 		case id1ERPLogin:
+			trayMu.Lock()
+			var lastBrowser *BrowserOption
+			if menuLastBrowser != nil {
+				b := *menuLastBrowser
+				lastBrowser = &b
+			}
+			trayMu.Unlock()
+			req := LoginRequest{Mode: LoginModeLastBrowser}
+			if lastBrowser != nil {
+				req.BrowserName = lastBrowser.Name
+				req.BrowserPath = lastBrowser.Path
+			}
+			go start1ERPLogin(hwnd, cfg, req)
+
+		case id1ERPLoginDefault:
+			go start1ERPLogin(hwnd, cfg, LoginRequest{Mode: LoginModeDefaultBrowser})
+
+		case id1ERPLoginCopy:
+			go start1ERPLogin(hwnd, cfg, LoginRequest{Mode: LoginModeCopyURL})
+
+		case id1ERPCopyActive:
 			go func() {
-				if cfg.On1ERPLogin == nil {
+				if cfg.CopyToClipboard == nil {
 					return
 				}
-				if !login1ERPInProgress.CompareAndSwap(false, true) {
-					showTrayBalloon("1erp.work Login", "A 1erp.work login is already in progress. Complete sign-in in your browser.")
+				login1ERPMu.Lock()
+				activeURL := login1ERPActiveURL
+				login1ERPMu.Unlock()
+				if activeURL == "" {
+					showTrayBalloon("1erp.work Login", "No active login URL is available right now.")
 					return
 				}
-				defer login1ERPInProgress.Store(false)
-
-				showTrayBalloon("1erp.work Login", "Opening your browser to sign in to 1erp.work...")
-				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-				defer cancel()
-
-				userEmail, relayEnabled, err := cfg.On1ERPLogin(ctx)
-				if err != nil {
+				if err := cfg.CopyToClipboard(activeURL); err != nil {
 					titlePtr, _ := syscall.UTF16PtrFromString("Tally MCP - 1erp.work Login")
-					failPtr, _ := syscall.UTF16PtrFromString(fmt.Sprintf("Failed to log in to 1erp.work: %v", err))
+					failPtr, _ := syscall.UTF16PtrFromString(fmt.Sprintf("Failed to copy login URL: %v", err))
 					procMessageBoxW.Call(hwnd, uintptr(unsafe.Pointer(failPtr)), uintptr(unsafe.Pointer(titlePtr)), MB_OK|MB_ICONERROR)
 					return
 				}
-
-				if relayEnabled {
-					if userEmail != "" {
-						showTrayBalloon("1erp.work Connected", fmt.Sprintf("Signed in as %s. Cloud relay is now active.", userEmail))
-					} else {
-						showTrayBalloon("1erp.work Connected", "Signed in to 1erp.work. Cloud relay is now active.")
-					}
-				} else {
-					if userEmail != "" {
-						showTrayBalloon("1erp.work Login", fmt.Sprintf("Signed in as %s. Set relay.enabled: true in config.yaml to connect.", userEmail))
-					} else {
-						showTrayBalloon("1erp.work Login", "Signed in to 1erp.work. Set relay.enabled: true in config.yaml to connect.")
-					}
-				}
+				showTrayBalloon("1erp.work Login", "Login URL copied to clipboard! Paste it into any browser to sign in.")
 			}()
+
+		case id1ERPCancelLogin:
+			login1ERPMu.Lock()
+			cancelFn := login1ERPCancel
+			login1ERPMu.Unlock()
+			if cancelFn != nil {
+				login1ERPCancelled.Store(true)
+				cancelFn()
+				showTrayBalloon("1erp.work Login", "Cancelled pending 1erp.work login.")
+			}
 
 		case id1ERPLogout:
 			go func() {
@@ -680,15 +781,36 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 			}()
 
 		case idExit:
+			cancelPending1ERPLogin()
 			procShell_NotifyIconW.Call(NIM_DELETE, uintptr(unsafe.Pointer(&currentNID)))
 			procDestroyWindow.Call(hwnd)
 			if cfg.OnQuit != nil {
 				cfg.OnQuit()
 			}
 			return 0
+
+		default:
+			if cmdID >= id1ERPBrowserBase && cmdID < id1ERPBrowserMax {
+				idx := cmdID - id1ERPBrowserBase
+				trayMu.Lock()
+				var chosen *BrowserOption
+				if idx >= 0 && idx < len(menuBrowsers) {
+					b := menuBrowsers[idx]
+					chosen = &b
+				}
+				trayMu.Unlock()
+				if chosen != nil {
+					go start1ERPLogin(hwnd, cfg, LoginRequest{
+						Mode:        LoginModeSpecificBrowser,
+						BrowserName: chosen.Name,
+						BrowserPath: chosen.Path,
+					})
+				}
+			}
 		}
 
 	case WM_CLOSE:
+		cancelPending1ERPLogin()
 		procShell_NotifyIconW.Call(NIM_DELETE, uintptr(unsafe.Pointer(&currentNID)))
 		procDestroyWindow.Call(hwnd)
 		return 0
@@ -700,6 +822,104 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 
 	ret, _, _ := procDefWindowProcW.Call(hwnd, uintptr(message), wParam, lParam)
 	return ret
+}
+
+func cancelPending1ERPLogin() {
+	login1ERPMu.Lock()
+	cancelFn := login1ERPCancel
+	login1ERPMu.Unlock()
+	if cancelFn != nil {
+		login1ERPCancelled.Store(true)
+		cancelFn()
+	}
+}
+
+func start1ERPLogin(hwnd uintptr, cfg Config, req LoginRequest) {
+	if cfg.On1ERPLogin == nil {
+		return
+	}
+	if !login1ERPInProgress.CompareAndSwap(false, true) {
+		if req.Mode == LoginModeCopyURL && cfg.CopyToClipboard != nil {
+			login1ERPMu.Lock()
+			activeURL := login1ERPActiveURL
+			login1ERPMu.Unlock()
+			if activeURL != "" {
+				if err := cfg.CopyToClipboard(activeURL); err == nil {
+					showTrayBalloon("1erp.work Login", "Active login URL copied to clipboard! Paste it into any browser to sign in.")
+					return
+				}
+			}
+		}
+		showTrayBalloon("1erp.work Login", "A 1erp.work login is already in progress. Complete sign-in in your browser or copy the active URL from the tray menu.")
+		return
+	}
+
+	login1ERPCancelled.Store(false)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	login1ERPMu.Lock()
+	login1ERPCancel = cancel
+	login1ERPActiveURL = ""
+	login1ERPMu.Unlock()
+
+	defer func() {
+		cancel()
+		login1ERPMu.Lock()
+		login1ERPCancel = nil
+		login1ERPActiveURL = ""
+		login1ERPMu.Unlock()
+		login1ERPInProgress.Store(false)
+	}()
+
+	req.OnURLReady = func(authURL string) {
+		login1ERPMu.Lock()
+		login1ERPActiveURL = authURL
+		login1ERPMu.Unlock()
+	}
+	req.OnDispatched = func() {
+		switch req.Mode {
+		case LoginModeCopyURL:
+			showTrayBalloon("1erp.work Login URL Copied", "Login URL copied to clipboard! Paste it into any browser to sign in to 1erp.work.")
+		case LoginModeSpecificBrowser:
+			if req.BrowserName != "" {
+				showTrayBalloon("1erp.work Login", fmt.Sprintf("Opening %s to sign in to 1erp.work...", req.BrowserName))
+			} else {
+				showTrayBalloon("1erp.work Login", "Opening your browser to sign in to 1erp.work...")
+			}
+		case LoginModeDefaultBrowser:
+			showTrayBalloon("1erp.work Login", "Opening your default browser to sign in to 1erp.work...")
+		default:
+			if req.BrowserName != "" {
+				showTrayBalloon("1erp.work Login", fmt.Sprintf("Opening %s to sign in to 1erp.work...", req.BrowserName))
+			} else {
+				showTrayBalloon("1erp.work Login", "Opening your browser to sign in to 1erp.work...")
+			}
+		}
+	}
+
+	userEmail, relayEnabled, err := cfg.On1ERPLogin(ctx, req)
+	if err != nil {
+		if login1ERPCancelled.Load() {
+			return
+		}
+		titlePtr, _ := syscall.UTF16PtrFromString("Tally MCP - 1erp.work Login")
+		failPtr, _ := syscall.UTF16PtrFromString(fmt.Sprintf("Failed to log in to 1erp.work: %v", err))
+		procMessageBoxW.Call(hwnd, uintptr(unsafe.Pointer(failPtr)), uintptr(unsafe.Pointer(titlePtr)), MB_OK|MB_ICONERROR)
+		return
+	}
+
+	if relayEnabled {
+		if userEmail != "" {
+			showTrayBalloon("1erp.work Connected", fmt.Sprintf("Signed in as %s. Cloud relay is now active.", userEmail))
+		} else {
+			showTrayBalloon("1erp.work Connected", "Signed in to 1erp.work. Cloud relay is now active.")
+		}
+	} else {
+		if userEmail != "" {
+			showTrayBalloon("1erp.work Login", fmt.Sprintf("Signed in as %s. Set relay.enabled: true in config.yaml to connect.", userEmail))
+		} else {
+			showTrayBalloon("1erp.work Login", "Signed in to 1erp.work. Set relay.enabled: true in config.yaml to connect.")
+		}
+	}
 }
 
 // Run creates the hidden window and notification area tray icon and runs the message loop.
