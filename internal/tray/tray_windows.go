@@ -7,7 +7,6 @@ import (
 	_ "embed"
 	"encoding/binary"
 	"fmt"
-	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -181,6 +180,7 @@ var (
 	login1ERPActiveURL  string
 	login1ERPCancel     context.CancelFunc
 	login1ERPCancelled  atomic.Bool
+	updateInProgress    atomic.Bool
 	menuBrowsers        []BrowserOption
 	menuLastBrowser     *BrowserOption
 )
@@ -289,6 +289,11 @@ func openFile(path string) {
 	procShellExecuteW.Call(0, uintptr(unsafe.Pointer(openPtr)), uintptr(unsafe.Pointer(pathPtr)), 0, 0, 1)
 }
 
+// Notify displays a system tray balloon notification if the tray window is active.
+func Notify(title, message string) {
+	showTrayBalloon(title, message)
+}
+
 func showTrayBalloon(title, msg string) {
 	trayMu.Lock()
 	defer trayMu.Unlock()
@@ -315,34 +320,17 @@ func updateTrayTooltip(tip string) {
 
 func restartApplication(hwnd uintptr, cfg Config) {
 	if cfg.OnRestart != nil {
-		if err := cfg.OnRestart(); err == nil {
-			procPostMessageW.Call(hwnd, WM_CLOSE, 0, 0)
+		if err := cfg.OnRestart(); err != nil {
+			titlePtr, _ := syscall.UTF16PtrFromString("Tally MCP - Restart Failed")
+			failPtr, _ := syscall.UTF16PtrFromString(fmt.Sprintf("Failed to restart automatically: %v\n\nPlease restart Tally MCP manually.", err))
+			procMessageBoxW.Call(hwnd, uintptr(unsafe.Pointer(failPtr)), uintptr(unsafe.Pointer(titlePtr)), MB_OK|MB_ICONERROR)
 			return
 		}
-	}
-
-	exePath, err := os.Executable()
-	if err != nil {
-		return
-	}
-	exePath, err = filepath.EvalSymlinks(exePath)
-	if err != nil {
+		procPostMessageW.Call(hwnd, WM_CLOSE, 0, 0)
 		return
 	}
 
-	// Command to wait ~1.5s for current instance to exit cleanly and release TCP port 8080,
-	// then start the new binary without opening a command window.
-	// ping 127.0.0.1 -n 2 >nul provides a reliable ~1.5s delay across all Windows versions.
-	cmdLine := fmt.Sprintf("/c ping 127.0.0.1 -n 2 >nul & start \"\" \"%s\"", exePath)
-	cmdPtr, _ := syscall.UTF16PtrFromString("cmd.exe")
-	argPtr, _ := syscall.UTF16PtrFromString(cmdLine)
-	openPtr, _ := syscall.UTF16PtrFromString("open")
-	dirPtr, _ := syscall.UTF16PtrFromString(filepath.Dir(exePath))
-
-	// SW_HIDE = 0 so no cmd window is shown
-	procShellExecuteW.Call(0, uintptr(unsafe.Pointer(openPtr)), uintptr(unsafe.Pointer(cmdPtr)), uintptr(unsafe.Pointer(argPtr)), uintptr(unsafe.Pointer(dirPtr)), 0)
-
-	// Close tray window cleanly (which triggers cleanup and shutdown)
+	// Fallback if no OnRestart callback is wired: trigger clean close
 	procPostMessageW.Call(hwnd, WM_CLOSE, 0, 0)
 }
 
@@ -698,6 +686,15 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 
 		case idCheckUpdate:
 			go func() {
+				if cfg.OnCheckUpdate == nil {
+					return
+				}
+				if !updateInProgress.CompareAndSwap(false, true) {
+					showTrayBalloon("Tally MCP Update", "An update check or installation is already in progress.")
+					return
+				}
+				defer updateInProgress.Store(false)
+
 				if cfg.OnCheckUpdate != nil {
 					ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 					defer cancel()

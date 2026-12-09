@@ -324,7 +324,29 @@ func (c *Client) connectAndServe(ctx context.Context, creds *Credentials) (bool,
 	if err != nil {
 		return false, err
 	}
-	defer ws.Close()
+
+	reqCtx, cancelReqs := context.WithCancel(context.Background())
+	var inflight sync.WaitGroup
+	defer func() {
+		if ctx.Err() != nil {
+			// Graceful shutdown: allow in-flight requests a short window to finish writing
+			// their responses over the still-open socket, then send 1001 Going Away.
+			done := make(chan struct{})
+			go func() {
+				inflight.Wait()
+				close(done)
+			}()
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+			}
+			cancelReqs()
+			_ = ws.CloseWithCode(WSCloseGoingAway, "server shutting down")
+		} else {
+			cancelReqs()
+			_ = ws.Close()
+		}
+	}()
 
 	// Send initial registration frame
 	reg := RelayEnvelope{
@@ -360,10 +382,11 @@ func (c *Client) connectAndServe(ctx context.Context, creds *Credentials) (bool,
 		}
 	}()
 
-	// Close socket on context cancellation so ReadMessage unblocks cleanly
+	// Interrupt ReadMessage on context cancellation without closing the write side,
+	// so in-flight responses can flush cleanly before the Going Away close frame is sent.
 	go func() {
 		<-pingCtx.Done()
-		_ = ws.Close()
+		ws.InterruptRead()
 	}()
 
 	for {
@@ -382,9 +405,17 @@ func (c *Client) connectAndServe(ctx context.Context, creds *Credentials) (bool,
 			pong, _ := json.Marshal(RelayEnvelope{Type: "pong", ID: env.ID})
 			_ = ws.WriteText(pong)
 		case "mcp_request":
-			go c.handleMCPRequest(ctx, ws, env)
+			inflight.Add(1)
+			go func(e RelayEnvelope) {
+				defer inflight.Done()
+				c.handleMCPRequest(reqCtx, ws, e)
+			}(env)
 		case "file_request":
-			go c.handleFileRequest(ws, env)
+			inflight.Add(1)
+			go func(e RelayEnvelope) {
+				defer inflight.Done()
+				c.handleFileRequest(ws, e)
+			}(env)
 		}
 	}
 }

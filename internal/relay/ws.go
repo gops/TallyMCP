@@ -27,6 +27,10 @@ const (
 	wsOpPing         = 0x9
 	wsOpPong         = 0xA
 
+	// Standard RFC 6455 WebSocket close status codes.
+	WSCloseNormalClosure = 1000
+	WSCloseGoingAway     = 1001
+
 	maxWSMessageBytes = 16 * 1024 * 1024 // 16 MB cap to prevent memory exhaustion
 )
 
@@ -199,8 +203,25 @@ func (c *WSConn) WritePing() error {
 	return c.writeFrame(wsOpPing, nil)
 }
 
-// Close sends a close frame and closes the underlying socket.
+// InterruptRead unblocks any active ReadMessage call without closing the write side,
+// allowing in-flight responses to flush before CloseWithCode closes the socket.
+func (c *WSConn) InterruptRead() {
+	c.closeMu.Lock()
+	closed := c.closed
+	c.closeMu.Unlock()
+	if !closed {
+		_ = c.conn.SetReadDeadline(time.Now())
+	}
+}
+
+// Close sends a normal close frame and closes the underlying socket.
 func (c *WSConn) Close() error {
+	return c.CloseWithCode(WSCloseNormalClosure, "")
+}
+
+// CloseWithCode sends an RFC 6455 Close control frame with status code and optional reason
+// using a short write deadline so shutdown never stalls on a dead link, then closes the socket.
+func (c *WSConn) CloseWithCode(code uint16, reason string) error {
 	c.closeMu.Lock()
 	if c.closed {
 		c.closeMu.Unlock()
@@ -209,7 +230,18 @@ func (c *WSConn) Close() error {
 	c.closed = true
 	c.closeMu.Unlock()
 
-	_ = c.writeFrame(wsOpClose, nil)
+	var payload []byte
+	if code > 0 {
+		// Control frame payloads are limited to 125 bytes total (2-byte code + <=123-byte reason)
+		if len(reason) > 123 {
+			reason = reason[:123]
+		}
+		payload = make([]byte, 2+len(reason))
+		binary.BigEndian.PutUint16(payload[:2], code)
+		copy(payload[2:], reason)
+	}
+
+	_ = c.writeFrameWithTimeout(wsOpClose, payload, 1*time.Second)
 	return c.conn.Close()
 }
 
@@ -266,6 +298,10 @@ func (c *WSConn) readFrame() (fin bool, opcode byte, payload []byte, err error) 
 }
 
 func (c *WSConn) writeFrame(opcode byte, payload []byte) error {
+	return c.writeFrameWithTimeout(opcode, payload, 15*time.Second)
+}
+
+func (c *WSConn) writeFrameWithTimeout(opcode byte, payload []byte, timeout time.Duration) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 
@@ -300,7 +336,7 @@ func (c *WSConn) writeFrame(opcode byte, payload []byte) error {
 	}
 	frame = append(frame, maskedPayload...)
 
-	_ = c.conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
+	_ = c.conn.SetWriteDeadline(time.Now().Add(timeout))
 	_, err := c.conn.Write(frame)
 	_ = c.conn.SetWriteDeadline(time.Time{})
 	return err

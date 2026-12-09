@@ -43,8 +43,14 @@ func main() {
 	// Step 0: Attach to parent console on Windows if invoked from cmd/PowerShell
 	tray.AttachParentConsole()
 
-	// Clean up any stale .old binary from a previous self-update
+	// Clean up any stale .old binary or temp files from a previous self-update
 	updater.CleanupOldBinary()
+
+	justRestarted := updater.WasJustRestarted()
+	if justRestarted {
+		_ = os.Unsetenv(updater.RestartedEnvVar)
+		log.Printf("[INFO] Restarted cleanly into version %s.", Version)
+	}
 
 	// Step 1: Parse CLI flags
 	configFlag := flag.String("config", "", "Path to configuration YAML file")
@@ -340,8 +346,13 @@ func main() {
 	if cfg.Server.Transport != "stdio" {
 		_, originalPort = mcp.ParseHostAndPort(cfg.Server.ListenAddress)
 
+		var retryWindow time.Duration
+		if justRestarted {
+			retryWindow = 3 * time.Second
+		}
+
 		var err error
-		listener, _, activePort, portChanged, err = mcp.BindAvailableListener(cfg.Server.ListenAddress)
+		listener, _, activePort, portChanged, err = mcp.BindAvailableListenerWithRetry(cfg.Server.ListenAddress, retryWindow)
 		if err != nil {
 			log.Fatalf("[FATAL] Failed to bind network port: %v", err)
 		}
@@ -351,7 +362,6 @@ func main() {
 			Port:    activePort,
 			Version: Version,
 		})
-		defer mdnsAdv.Shutdown()
 
 		printBanner(cfg, configPath, activePort, portChanged, originalPort)
 	}
@@ -396,18 +406,27 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	// Periodically evict expired master-data cache entries so idle RAM stays low
-	tallyClient.Cache().StartCleanup(ctx, 0)
+	// Periodically evict expired master-data and sync snapshot cache entries so idle RAM stays low
+	tallyClient.StartCacheCleanup(ctx)
 
 	if mdnsAdv != nil {
 		srv.SetMDNSStatusProvider(mdnsAdv.Status)
-		go func() {
-			<-ctx.Done()
-			mdnsAdv.Shutdown()
-		}()
 	}
 
 	var restartRequested atomic.Bool
+	requestRestart := func(skipSpawn bool) error {
+		if !restartRequested.CompareAndSwap(false, true) {
+			// Restart already scheduled; ensure shutdown is triggered.
+			cancel()
+			return nil
+		}
+		if err := updater.PrepareRestart(skipSpawn); err != nil {
+			restartRequested.Store(false)
+			return err
+		}
+		cancel()
+		return nil
+	}
 
 	// Step 7a: Background auto-updater (checks every 5 minutes by default, auto-downloads, installs & restarts)
 	autoUpdater := updater.NewAutoUpdater(updater.AutoConfig{
@@ -422,14 +441,12 @@ func main() {
 			log.Printf("   Run '%s --update' to apply the update.", filepath.Base(os.Args[0]))
 			log.Println("==================================================================")
 		},
+		OnUpdatingFn: func(info *updater.UpdateInfo) {
+			tray.Notify("Tally MCP Auto-Update", fmt.Sprintf("Downloading and installing %s in background...", info.LatestVersion))
+		},
 		OnRestartFn: func(info *updater.UpdateInfo) error {
-			restartRequested.Store(true)
-			if err := updater.PrepareRestart(cfg.Server.Transport == "stdio"); err != nil {
-				restartRequested.Store(false)
-				return err
-			}
-			cancel()
-			return nil
+			tray.Notify("Tally MCP Updated", fmt.Sprintf("Installed %s. Closing connections and restarting...", info.LatestVersion))
+			return requestRestart(cfg.Server.Transport == "stdio")
 		},
 	})
 	srv.SetUpdaterStatusProvider(autoUpdater.Status)
@@ -446,7 +463,6 @@ func main() {
 	if cfg.Relay.Enabled {
 		relayClient.Start(ctx)
 	}
-	defer relayClient.Stop()
 
 	serverDone := make(chan struct{})
 	serverErrChan := make(chan error, 1)
@@ -463,16 +479,65 @@ func main() {
 		}
 	}()
 
+	// Unified graceful shutdown: explicitly closes MCP HTTP/SSE/StreamableHTTP clients,
+	// drains & closes the 1erp.work WebSocket relay (1001 Going Away), sends mDNS goodbye
+	// packets, and releases Tally idle connections BEFORE process exit or execve restart.
+	var shutdownOnce sync.Once
+	shutdownAll := func() {
+		shutdownOnce.Do(func() {
+			cancel()
+
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-serverDone
+			}()
+
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				relayClient.Stop()
+			}()
+
+			if mdnsAdv != nil {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					mdnsAdv.Shutdown()
+				}()
+			}
+
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				tallyClient.Close()
+			}()
+
+			done := make(chan struct{})
+			go func() {
+				wg.Wait()
+				close(done)
+			}()
+
+			select {
+			case <-done:
+				log.Println("[INFO] All connections closed cleanly.")
+			case <-time.After(6 * time.Second):
+				log.Println("[WARN] Shutdown drain ceiling reached; proceeding with exit.")
+			}
+		})
+	}
+	defer shutdownAll()
+
 	// If headless mode is requested or stdio transport is used, run without tray
 	if *noTrayFlag || cfg.Server.Transport == "stdio" {
 		select {
 		case err := <-serverErrChan:
+			shutdownAll()
 			log.Fatalf("[FATAL] Server terminated with error: %v", err)
 		case <-ctx.Done():
-			select {
-			case <-serverDone:
-			case <-time.After(3 * time.Second):
-			}
+			shutdownAll()
 			log.Println("[INFO] Server exited cleanly.")
 		}
 		if restartRequested.Load() {
@@ -623,13 +688,7 @@ func main() {
 			return updater.ApplyUpdate(c, info, progressFn)
 		},
 		OnRestart: func() error {
-			restartRequested.Store(true)
-			if err := updater.PrepareRestart(false); err != nil {
-				restartRequested.Store(false)
-				return err
-			}
-			cancel()
-			return nil
+			return requestRestart(false)
 		},
 		OnQuit: func() {
 			cancel()
@@ -640,13 +699,15 @@ func main() {
 		log.Printf("[WARN] System tray error: %v", err)
 	}
 
-	// Wait for server to finish cleanup
+	// Shut down all active connections cleanly BEFORE completing restart or exiting
+	shutdownAll()
+
 	select {
 	case err := <-serverErrChan:
 		log.Fatalf("[FATAL] Server terminated with error: %v", err)
-	case <-serverDone:
-	case <-time.After(3 * time.Second):
+	default:
 	}
+
 	log.Println("[INFO] Server exited cleanly.")
 	if restartRequested.Load() {
 		if err := updater.CompleteRestart(); err != nil {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"runtime"
 	"strconv"
 	"strings"
@@ -16,6 +17,7 @@ type GitHubRelease struct {
 	TagName     string        `json:"tag_name"`
 	Name        string        `json:"name"`
 	Body        string        `json:"body"`
+	Draft       bool          `json:"draft"`
 	Prerelease  bool          `json:"prerelease"`
 	PublishedAt time.Time     `json:"published_at"`
 	Assets      []GitHubAsset `json:"assets"`
@@ -43,11 +45,47 @@ type UpdateInfo struct {
 	ChecksumsURL   string    `json:"checksums_url,omitempty"`
 }
 
+// RateLimitError indicates the GitHub API rate limit was exceeded.
+type RateLimitError struct {
+	StatusCode int
+	ResetAt    time.Time
+}
+
+func (e *RateLimitError) Error() string {
+	if !e.ResetAt.IsZero() {
+		wait := time.Until(e.ResetAt).Round(time.Second)
+		if wait < 0 {
+			wait = 0
+		}
+		return fmt.Sprintf("github API rate limit exceeded (HTTP %d, resets in %s)", e.StatusCode, wait)
+	}
+	return fmt.Sprintf("github API rate limit exceeded (HTTP %d)", e.StatusCode)
+}
+
 const defaultGitHubAPIBaseURL = "https://api.github.com"
 
 var (
-	githubAPIClient = &http.Client{Timeout: 15 * time.Second}
+	githubAPIClient = &http.Client{
+		Timeout: 15 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return fmt.Errorf("stopped after 10 redirects")
+			}
+			// Never leak Authorization header across hosts (e.g. to CDN/S3)
+			if len(via) > 0 && req.URL.Host != via[0].URL.Host {
+				req.Header.Del("Authorization")
+			}
+			return nil
+		},
+	}
 )
+
+func githubAuthToken() string {
+	if tok := strings.TrimSpace(os.Getenv("TALLY_GITHUB_TOKEN")); tok != "" {
+		return tok
+	}
+	return strings.TrimSpace(os.Getenv("GITHUB_TOKEN"))
+}
 
 // FetchLatestRelease queries GitHub Releases API for the latest version.
 func FetchLatestRelease(ctx context.Context, repo string) (*GitHubRelease, error) {
@@ -79,6 +117,9 @@ func fetchLatestReleaseWithETag(ctx context.Context, apiBaseURL, repo, etag stri
 
 	req.Header.Set("User-Agent", "Tally-MCP-Updater")
 	req.Header.Set("Accept", "application/vnd.github.v3+json")
+	if tok := githubAuthToken(); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
 	if etag != "" {
 		req.Header.Set("If-None-Match", etag)
 	}
@@ -95,6 +136,13 @@ func fetchLatestReleaseWithETag(ctx context.Context, apiBaseURL, repo, etag stri
 	if resp.StatusCode == http.StatusNotFound {
 		return nil, "", false, fmt.Errorf("no releases found for repository %s", repo)
 	}
+	if resp.StatusCode == http.StatusTooManyRequests ||
+		(resp.StatusCode == http.StatusForbidden && (resp.Header.Get("X-RateLimit-Remaining") == "0" || resp.Header.Get("Retry-After") != "")) {
+		return nil, "", false, &RateLimitError{
+			StatusCode: resp.StatusCode,
+			ResetAt:    parseRateLimitReset(resp.Header),
+		}
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, "", false, fmt.Errorf("github API returned HTTP status %d", resp.StatusCode)
 	}
@@ -107,9 +155,39 @@ func fetchLatestReleaseWithETag(ctx context.Context, apiBaseURL, repo, etag stri
 	return &release, resp.Header.Get("ETag"), false, nil
 }
 
+func parseRateLimitReset(h http.Header) time.Time {
+	if ra := strings.TrimSpace(h.Get("Retry-After")); ra != "" {
+		if secs, err := strconv.Atoi(ra); err == nil && secs > 0 {
+			return time.Now().Add(time.Duration(secs) * time.Second)
+		}
+		if t, err := http.ParseTime(ra); err == nil {
+			return t
+		}
+	}
+	if resetStr := strings.TrimSpace(h.Get("X-RateLimit-Reset")); resetStr != "" {
+		if unixSecs, err := strconv.ParseInt(resetStr, 10, 64); err == nil && unixSecs > 0 {
+			return time.Unix(unixSecs, 0)
+		}
+	}
+	return time.Now().Add(5 * time.Minute)
+}
+
 // SelectMatchingAsset selects the release asset best matching the current operating system and CPU architecture.
 func SelectMatchingAsset(assets []GitHubAsset) (*GitHubAsset, error) {
 	return SelectMatchingAssetForPlatform(assets, runtime.GOOS, runtime.GOARCH)
+}
+
+func matchesArch(name, goarch string) bool {
+	if strings.Contains(name, goarch) {
+		return true
+	}
+	switch goarch {
+	case "amd64":
+		return strings.Contains(name, "x86_64") || strings.Contains(name, "x64")
+	case "arm64":
+		return strings.Contains(name, "aarch64")
+	}
+	return false
 }
 
 // SelectMatchingAssetForPlatform selects the release asset best matching the given OS and architecture.
@@ -118,12 +196,24 @@ func SelectMatchingAssetForPlatform(assets []GitHubAsset, goos, goarch string) (
 	goarch = strings.ToLower(strings.TrimSpace(goarch))
 
 	if goos != "windows" {
+		// Prefer compressed archives (.tar.gz / .tgz / .zip) matching OS + Arch
 		for _, asset := range assets {
 			name := strings.ToLower(asset.Name)
 			if strings.EqualFold(name, "checksums.txt") || strings.Contains(name, "windows") || strings.HasSuffix(name, ".exe") {
 				continue
 			}
-			if strings.Contains(name, goos) && strings.Contains(name, goarch) {
+			if strings.Contains(name, goos) && matchesArch(name, goarch) &&
+				(strings.HasSuffix(name, ".tar.gz") || strings.HasSuffix(name, ".tgz") || strings.HasSuffix(name, ".zip")) {
+				a := asset
+				return &a, nil
+			}
+		}
+		for _, asset := range assets {
+			name := strings.ToLower(asset.Name)
+			if strings.EqualFold(name, "checksums.txt") || strings.Contains(name, "windows") || strings.HasSuffix(name, ".exe") {
+				continue
+			}
+			if strings.Contains(name, goos) && matchesArch(name, goarch) {
 				a := asset
 				return &a, nil
 			}
@@ -147,7 +237,7 @@ func SelectMatchingAssetForPlatform(assets []GitHubAsset, goos, goarch string) (
 		if strings.EqualFold(name, "checksums.txt") {
 			continue
 		}
-		if strings.Contains(name, "windows") && strings.Contains(name, goarch) && strings.HasSuffix(name, ".zip") {
+		if strings.Contains(name, "windows") && matchesArch(name, goarch) && strings.HasSuffix(name, ".zip") {
 			a := asset
 			return &a, nil
 		}
@@ -159,7 +249,7 @@ func SelectMatchingAssetForPlatform(assets []GitHubAsset, goos, goarch string) (
 		if strings.EqualFold(name, "checksums.txt") {
 			continue
 		}
-		if strings.Contains(name, "windows") && strings.Contains(name, goarch) {
+		if strings.Contains(name, "windows") && matchesArch(name, goarch) {
 			a := asset
 			return &a, nil
 		}
@@ -180,32 +270,96 @@ func SelectMatchingAssetForPlatform(assets []GitHubAsset, goos, goarch string) (
 	return nil, fmt.Errorf("no compatible asset found in release for OS=%s Arch=%s (checked %d assets)", goos, goarch, len(assets))
 }
 
-// IsNewerVersion returns true if remoteVersion is strictly newer than currentVersion.
+// IsNewerVersion returns true if remoteVersion is strictly newer than currentVersion
+// according to Semantic Versioning (including pre-release precedence).
 func IsNewerVersion(currentVersion, remoteVersion string) bool {
-	curr := parseSemVer(currentVersion)
-	rem := parseSemVer(remoteVersion)
+	currNums, currPre := parseSemVer(currentVersion)
+	remNums, remPre := parseSemVer(remoteVersion)
 
 	for i := 0; i < 3; i++ {
-		if rem[i] > curr[i] {
+		if remNums[i] > currNums[i] {
 			return true
 		}
-		if rem[i] < curr[i] {
+		if remNums[i] < currNums[i] {
 			return false
 		}
+	}
+
+	// Same major.minor.patch: a stable release (no prerelease) is newer than a prerelease.
+	if currPre != "" && remPre == "" {
+		return true
+	}
+	if currPre == "" && remPre != "" {
+		return false
+	}
+	if currPre != "" && remPre != "" {
+		return comparePrerelease(currPre, remPre) < 0
 	}
 	return false
 }
 
-// parseSemVer parses "v1.2.3" or "1.2.3" into [1, 2, 3].
-func parseSemVer(v string) [3]int {
-	v = strings.TrimPrefix(strings.TrimSpace(v), "v")
+// parseSemVer parses "v1.2.3-beta.1+meta" into ([1, 2, 3], "beta.1").
+func parseSemVer(v string) ([3]int, string) {
+	v = strings.TrimSpace(v)
+	v = strings.TrimPrefix(v, "v")
+	v = strings.TrimPrefix(v, "V")
+
+	// Strip build metadata (+...)
+	if plusIdx := strings.IndexByte(v, '+'); plusIdx >= 0 {
+		v = v[:plusIdx]
+	}
+
+	// Split optional prerelease tag (-...)
+	var pre string
+	if dashIdx := strings.IndexByte(v, '-'); dashIdx >= 0 {
+		pre = v[dashIdx+1:]
+		v = v[:dashIdx]
+	}
+
 	parts := strings.Split(v, ".")
 	var res [3]int
 	for i := 0; i < len(parts) && i < 3; i++ {
-		// Clean off pre-release tags like 1.2.3-beta
-		numStr := strings.Split(parts[i], "-")[0]
-		n, _ := strconv.Atoi(numStr)
+		n, _ := strconv.Atoi(parts[i])
 		res[i] = n
 	}
-	return res
+	return res, pre
+}
+
+func comparePrerelease(a, b string) int {
+	aParts := strings.Split(a, ".")
+	bParts := strings.Split(b, ".")
+	n := len(aParts)
+	if len(bParts) < n {
+		n = len(bParts)
+	}
+	for i := 0; i < n; i++ {
+		if aParts[i] == bParts[i] {
+			continue
+		}
+		ai, aErr := strconv.Atoi(aParts[i])
+		bi, bErr := strconv.Atoi(bParts[i])
+		switch {
+		case aErr == nil && bErr == nil:
+			if ai < bi {
+				return -1
+			}
+			return 1
+		case aErr == nil && bErr != nil:
+			return -1 // numeric identifiers have lower precedence than non-numeric
+		case aErr != nil && bErr == nil:
+			return 1
+		default:
+			if aParts[i] < bParts[i] {
+				return -1
+			}
+			return 1
+		}
+	}
+	if len(aParts) < len(bParts) {
+		return -1
+	}
+	if len(aParts) > len(bParts) {
+		return 1
+	}
+	return 0
 }

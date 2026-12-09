@@ -156,6 +156,10 @@ func TestWriteDefaultConfigMatchesDefaultsAndNewEnvOverrides(t *testing.T) {
 	t.Setenv("TALLY_AUDIT_LOG_FILE", filepath.Join(tmpDir, "audit.jsonl"))
 	t.Setenv("TALLY_STRICT_ACCOUNTING_RULES", "true")
 	t.Setenv("TALLY_UPDATER_EXPOSE_MCP_TOOLS", "true")
+	t.Setenv("TALLY_DIAL_TIMEOUT_SECONDS", "4")
+	t.Setenv("TALLY_TIMEOUT_SECONDS", "45")
+	t.Setenv("TALLY_SYNC_TIMEOUT_SECONDS", "110")
+	t.Setenv("TALLY_SYNC_CACHE_TTL_SECONDS", "240")
 
 	cfg2, _, err := config.Load(configPath)
 	if err != nil {
@@ -172,5 +176,17 @@ func TestWriteDefaultConfigMatchesDefaultsAndNewEnvOverrides(t *testing.T) {
 	}
 	if !cfg2.Updater.ExposeMCPTools {
 		t.Errorf("expected ExposeMCPTools=true")
+	}
+	if cfg2.Tally.DialTimeoutSeconds != 4 {
+		t.Errorf("expected DialTimeoutSeconds=4, got %d", cfg2.Tally.DialTimeoutSeconds)
+	}
+	if cfg2.Tally.TimeoutSeconds != 45 {
+		t.Errorf("expected TimeoutSeconds=45, got %d", cfg2.Tally.TimeoutSeconds)
+	}
+	if cfg2.Tally.SyncTimeoutSeconds != 110 {
+		t.Errorf("expected SyncTimeoutSeconds=110, got %d", cfg2.Tally.SyncTimeoutSeconds)
+	}
+	if cfg2.Tally.SyncCacheTTLSeconds != 240 {
+		t.Errorf("expected SyncCacheTTLSeconds=240, got %d", cfg2.Tally.SyncCacheTTLSeconds)
 	}
 }

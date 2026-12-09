@@ -4,8 +4,17 @@ import (
 	"context"
 	"encoding/xml"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	defaultSyncCacheTTL        = 3 * time.Minute
+	defaultSyncCacheMaxEntries = 16
+	defaultSyncCacheMaxBytes   = 32 * 1024 * 1024 // 32 MiB bounded snapshot cache
 )
 
 // UnitItem represents a Unit of Measure master in Tally.
@@ -58,6 +67,198 @@ type SyncDeltaResponse struct {
 	HasMore      bool   `json:"has_more"`
 	NextOffset   *int   `json:"next_offset,omitempty"`
 	Items        any    `json:"items"`
+}
+
+type syncDeltaSnapshot struct {
+	companyName string
+	companyGUID string
+	entityType  string
+	items       any
+	totalCount  int
+	approxBytes int64
+	expiresAt   time.Time
+}
+
+// syncSnapshotCache is a thread-safe, short-TTL, memory-bounded cache for paginated sync_delta snapshots.
+type syncSnapshotCache struct {
+	mu         sync.RWMutex
+	entries    map[string]*syncDeltaSnapshot
+	companies  []CompanyItem
+	compExpiry time.Time
+	ttl        time.Duration
+	maxEntries int
+	maxBytes   int64
+	totalBytes int64
+}
+
+func newSyncSnapshotCache(ttl time.Duration, maxEntries int, maxBytes int64) *syncSnapshotCache {
+	if ttl <= 0 {
+		ttl = defaultSyncCacheTTL
+	}
+	if maxEntries <= 0 {
+		maxEntries = defaultSyncCacheMaxEntries
+	}
+	if maxBytes <= 0 {
+		maxBytes = defaultSyncCacheMaxBytes
+	}
+	return &syncSnapshotCache{
+		entries:    make(map[string]*syncDeltaSnapshot),
+		ttl:        ttl,
+		maxEntries: maxEntries,
+		maxBytes:   maxBytes,
+	}
+}
+
+func (sc *syncSnapshotCache) Get(key string) (*syncDeltaSnapshot, bool) {
+	if sc == nil {
+		return nil, false
+	}
+	now := time.Now()
+	sc.mu.RLock()
+	snap, ok := sc.entries[key]
+	sc.mu.RUnlock()
+	if !ok || snap == nil || now.After(snap.expiresAt) {
+		return nil, false
+	}
+	return snap, true
+}
+
+func (sc *syncSnapshotCache) Set(key string, snap *syncDeltaSnapshot) {
+	if sc == nil || snap == nil {
+		return
+	}
+	now := time.Now()
+	approx := snap.approxBytes
+	if approx <= 0 {
+		approx = 256
+	}
+
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+
+	// Remove existing entry for key before re-evaluating capacity.
+	if prev, exists := sc.entries[key]; exists {
+		sc.totalBytes -= prev.approxBytes
+		delete(sc.entries, key)
+	}
+
+	// Never exceed total memory budget with a single oversized snapshot.
+	if sc.maxBytes > 0 && approx > sc.maxBytes {
+		return
+	}
+
+	// Prune expired entries first.
+	for k, e := range sc.entries {
+		if now.After(e.expiresAt) {
+			sc.totalBytes -= e.approxBytes
+			delete(sc.entries, k)
+		}
+	}
+
+	// Evict earliest-expiring entries until entry count and byte budget allow insertion.
+	for (sc.maxEntries > 0 && len(sc.entries) >= sc.maxEntries) ||
+		(sc.maxBytes > 0 && sc.totalBytes+approx > sc.maxBytes && len(sc.entries) > 0) {
+		var oldestKey string
+		var oldestExp time.Time
+		for k, e := range sc.entries {
+			if oldestKey == "" || e.expiresAt.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = e.expiresAt
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		sc.totalBytes -= sc.entries[oldestKey].approxBytes
+		delete(sc.entries, oldestKey)
+	}
+
+	snap.approxBytes = approx
+	snap.expiresAt = now.Add(sc.ttl)
+	sc.entries[key] = snap
+	sc.totalBytes += approx
+}
+
+func (sc *syncSnapshotCache) GetCompanies() ([]CompanyItem, bool) {
+	if sc == nil {
+		return nil, false
+	}
+	now := time.Now()
+	sc.mu.RLock()
+	defer sc.mu.RUnlock()
+	if len(sc.companies) == 0 || now.After(sc.compExpiry) {
+		return nil, false
+	}
+	return slices.Clone(sc.companies), true
+}
+
+func (sc *syncSnapshotCache) SetCompanies(comps []CompanyItem) {
+	if sc == nil || len(comps) == 0 {
+		return
+	}
+	sc.mu.Lock()
+	sc.companies = slices.Clone(comps)
+	sc.compExpiry = time.Now().Add(sc.ttl)
+	sc.mu.Unlock()
+}
+
+func (sc *syncSnapshotCache) InvalidateAll() {
+	if sc == nil {
+		return
+	}
+	sc.mu.Lock()
+	sc.entries = make(map[string]*syncDeltaSnapshot)
+	sc.totalBytes = 0
+	sc.companies = nil
+	sc.compExpiry = time.Time{}
+	sc.mu.Unlock()
+}
+
+func (sc *syncSnapshotCache) PruneExpired() int {
+	if sc == nil {
+		return 0
+	}
+	now := time.Now()
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	removed := 0
+	for k, e := range sc.entries {
+		if now.After(e.expiresAt) {
+			sc.totalBytes -= e.approxBytes
+			delete(sc.entries, k)
+			removed++
+		}
+	}
+	if removed > 0 && len(sc.entries) == 0 {
+		sc.entries = make(map[string]*syncDeltaSnapshot)
+		sc.totalBytes = 0
+	}
+	if len(sc.companies) > 0 && now.After(sc.compExpiry) {
+		sc.companies = nil
+		sc.compExpiry = time.Time{}
+	}
+	return removed
+}
+
+func (sc *syncSnapshotCache) StartCleanup(ctx context.Context, interval time.Duration) {
+	if sc == nil || ctx == nil {
+		return
+	}
+	if interval <= 0 {
+		interval = time.Minute
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				sc.PruneExpired()
+			}
+		}
+	}()
 }
 
 const syncCompaniesTemplate = `<ENVELOPE>
@@ -221,6 +422,9 @@ const syncStockItemsTemplate = `<ENVELOPE>
   </BODY>
 </ENVELOPE>`
 
+// Lean voucher projection: explicitly fetches only fields parsed by VoucherItem / LedgerEntryRecord /
+// VoucherInventoryEntry instead of wildcard AllLedgerEntries.* / AllInventoryEntries.* so TallyPrime
+// skips serializing dozens of unused sub-collections (audit trails, UDFs, GST overrides, order lists).
 const syncVouchersTemplate = `<ENVELOPE>
   <HEADER>
     <VERSION>1</VERSION>
@@ -241,7 +445,7 @@ const syncVouchersTemplate = `<ENVELOPE>
           <COLLECTION NAME="SyncVoucherColl" ISMODIFY="No" ISFIXED="No">
             <TYPE>Voucher</TYPE>
             {{if gt .SinceAlterID 0}}<FILTER>SyncAlterFilter</FILTER>{{end}}
-            <FETCH>GUID, AlterID, MasterId, Date, EffectiveDate, VoucherTypeName, VoucherNumber, Reference, PartyLedgerName, Amount, Narration, IsCancelled, IsDeleted, AllLedgerEntries.*, AllInventoryEntries.*</FETCH>
+            <FETCH>GUID, AlterID, MasterId, Date, EffectiveDate, VoucherTypeName, VoucherNumber, Reference, PartyLedgerName, Amount, Narration, IsCancelled, IsDeleted, AllLedgerEntries.LedgerName, AllLedgerEntries.Amount, AllLedgerEntries.IsDeemedPositive, AllLedgerEntries.BankAllocations.PaymentFavouring, AllLedgerEntries.BankAllocations.TransactionType, AllLedgerEntries.BankAllocations.InstrumentNumber, AllLedgerEntries.BankAllocations.InstrumentDate, AllLedgerEntries.BankAllocations.BankersDate, AllLedgerEntries.BankAllocations.Amount, AllInventoryEntries.StockItemName, AllInventoryEntries.Rate, AllInventoryEntries.BilledQty, AllInventoryEntries.ActualQty, AllInventoryEntries.Amount, AllInventoryEntries.Discount, AllInventoryEntries.BatchAllocations.GodownName, AllInventoryEntries.BatchAllocations.BatchName, AllInventoryEntries.BatchAllocations.Amount, AllInventoryEntries.BatchAllocations.ActualQty, AllInventoryEntries.BatchAllocations.BilledQty, AllInventoryEntries.AccountingAllocations.LedgerName, AllInventoryEntries.AccountingAllocations.Amount, AllInventoryEntries.AccountingAllocations.IsDeemedPositive</FETCH>
           </COLLECTION>
           {{if gt .SinceAlterID 0}}<SYSTEM TYPE="Formulae" NAME="SyncAlterFilter">$$Number:$AlterID &gt; {{.SinceAlterID}}</SYSTEM>{{end}}
         </TDLMESSAGE>
@@ -290,7 +494,32 @@ type rawStockItemSyncXML struct {
 	GSTDetailsAlt []stockGSTDetailXML `xml:"GSTDETAILS"`
 }
 
+func formatSyncDeltaParams(opts SyncDeltaOptions, cleanFrom, cleanTo string, offset, limit int) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "entity_type=%s", opts.EntityType)
+	if opts.Company != "" {
+		fmt.Fprintf(&b, " company=%q", opts.Company)
+	}
+	fmt.Fprintf(&b, " since_alter_id=%d", opts.SinceAlterID)
+	if cleanFrom != "" || cleanTo != "" {
+		fmt.Fprintf(&b, " range=%s..%s", cleanFrom, cleanTo)
+	}
+	fmt.Fprintf(&b, " offset=%d limit=%d", offset, limit)
+	return b.String()
+}
+
+func syncSnapshotCacheKey(company, entityType string, sinceAlterID int64, cleanFrom, cleanTo string) string {
+	return fmt.Sprintf("sync_delta:%s:%s:%d:%s:%s",
+		strings.ToLower(strings.TrimSpace(company)),
+		entityType,
+		sinceAlterID,
+		cleanFrom,
+		cleanTo,
+	)
+}
+
 // FetchSyncDelta pulls incremental, AlterID-sorted, paginated Tally records for 1ERP sync.
+// Snapshots are cached briefly across offset > 0 pagination calls; offset == 0 forces a fresh fetch.
 func (c *Client) FetchSyncDelta(ctx context.Context, opts SyncDeltaOptions) (*SyncDeltaResponse, error) {
 	ent := strings.ToLower(strings.TrimSpace(opts.EntityType))
 	company := strings.TrimSpace(opts.Company)
@@ -312,34 +541,120 @@ func (c *Client) FetchSyncDelta(ctx context.Context, opts SyncDeltaOptions) (*Sy
 		offset = 0
 	}
 
+	cleanFrom := CleanDate(opts.FromDate)
+	cleanTo := CleanDate(opts.ToDate)
+	opName := fmt.Sprintf("tally_sync_delta(%s)", ent)
+	paramsStr := formatSyncDeltaParams(opts, cleanFrom, cleanTo, offset, limit)
+	cacheKey := syncSnapshotCacheKey(company, ent, opts.SinceAlterID, cleanFrom, cleanTo)
+
+	// Serve subsequent pages (offset > 0) directly from the bounded snapshot cache when available.
+	// offset == 0 always forces a fresh query against Tally and refreshes the cached snapshot.
+	if offset > 0 && c.syncCache != nil {
+		if snap, ok := c.syncCache.Get(cacheKey); ok {
+			resp := buildSyncDeltaPage(snap, opts, offset, limit)
+			c.logSyncDeltaMetrics(opts, cleanFrom, cleanTo, offset, limit, execMetrics{}, snap.totalCount, resp.Returned, true, nil)
+			return resp, nil
+		}
+	}
+
 	xmlQuery, err := BuildSyncDeltaXML(opts)
 	if err != nil {
+		c.logSyncDeltaMetrics(opts, cleanFrom, cleanTo, offset, limit, execMetrics{}, 0, 0, false, err)
 		return nil, err
 	}
-	raw, err := c.ExecuteRawXML(ctx, xmlQuery)
+
+	syncTimeout := c.syncTimeout
+	if syncTimeout <= 0 {
+		syncTimeout = 120 * time.Second
+	}
+
+	raw, metrics, err := c.executeRawXMLWithMeta(ctx, xmlQuery, execOptions{
+		Operation: opName,
+		Params:    paramsStr,
+		Timeout:   syncTimeout,
+	})
 	if err != nil {
+		c.logSyncDeltaMetrics(opts, cleanFrom, cleanTo, offset, limit, metrics, 0, 0, false, err)
 		return nil, err
 	}
 
-	resp := &SyncDeltaResponse{
-		CompanyName:  company,
-		EntityType:   ent,
-		SinceAlterID: opts.SinceAlterID,
-		Offset:       offset,
-		Limit:        limit,
+	snap, parseErr := parseSyncDeltaSnapshot(ent, company, opts.SinceAlterID, raw)
+	if parseErr != nil {
+		xmlErr := &TallyError{
+			Code:            ErrCodeXMLError,
+			Message:         fmt.Sprintf("Tally XML error at %s: %v", c.baseURL, parseErr),
+			Operation:       opName,
+			Params:          paramsStr,
+			Endpoint:        c.baseURL,
+			Phase:           PhaseParsingXML,
+			Elapsed:         metrics.TotalTime,
+			Timeout:         effectiveBudget(ctx, syncTimeout),
+			QueueWait:       metrics.QueueWait,
+			BytesReceived:   len(raw),
+			ResponseSnippet: truncateSnippet(raw, 200),
+			Cause:           parseErr,
+		}
+		c.logSyncDeltaMetrics(opts, cleanFrom, cleanTo, offset, limit, metrics, 0, 0, false, xmlErr)
+		return nil, xmlErr
 	}
 
-	// Best-effort company GUID resolution (cached via ListCompanies or parsed directly for companies).
-	if ent != "companies" {
-		if comps, cErr := c.fetchSyncCompanies(ctx); cErr == nil {
+	// Best-effort company GUID resolution (cached across sync phases to avoid extra Tally queries).
+	if ent == "companies" {
+		if comps, ok := snap.items.([]CompanyItem); ok && len(comps) > 0 {
+			if c.syncCache != nil {
+				c.syncCache.SetCompanies(comps)
+			}
+			if snap.companyGUID == "" {
+				snap.companyName = comps[0].Name
+				snap.companyGUID = comps[0].GUID
+			}
+		}
+	} else {
+		if comps, cErr := c.fetchSyncCompaniesCached(ctx); cErr == nil {
 			for _, comp := range comps {
 				if company == "" || strings.EqualFold(comp.Name, company) {
-					resp.CompanyName = comp.Name
-					resp.CompanyGUID = comp.GUID
+					snap.companyName = comp.Name
+					snap.companyGUID = comp.GUID
 					break
 				}
 			}
 		}
+	}
+
+	snap.approxBytes = int64(len(raw))
+	if snap.approxBytes < 256 {
+		snap.approxBytes = 256
+	}
+	if c.syncCache != nil {
+		c.syncCache.Set(cacheKey, snap)
+	}
+
+	resp := buildSyncDeltaPage(snap, opts, offset, limit)
+	c.logSyncDeltaMetrics(opts, cleanFrom, cleanTo, offset, limit, metrics, snap.totalCount, resp.Returned, false, nil)
+	return resp, nil
+}
+
+func (c *Client) logSyncDeltaMetrics(opts SyncDeltaOptions, cleanFrom, cleanTo string, offset, limit int, metrics execMetrics, recordsMatched, returned int, cacheHit bool, err error) {
+	errCategory := ErrorCodeOf(err)
+	if err != nil {
+		c.logPrintf("[WARN] tally_sync_delta entity_type=%s company=%q since_alter_id=%d from_date=%s to_date=%s offset=%d limit=%d cache_hit=%v queue_wait_ms=%d tally_ttfb_ms=%d body_read_ms=%d xml_bytes=%d records_matched=%d error_category=%s err=%v",
+			opts.EntityType, opts.Company, opts.SinceAlterID, cleanFrom, cleanTo, offset, limit,
+			cacheHit, metrics.QueueWait.Milliseconds(), metrics.TallyTTFB.Milliseconds(), metrics.BodyRead.Milliseconds(),
+			metrics.XMLBytes, recordsMatched, errCategory, err,
+		)
+		return
+	}
+	c.logPrintf("[INFO] tally_sync_delta entity_type=%s company=%q since_alter_id=%d from_date=%s to_date=%s offset=%d limit=%d cache_hit=%v queue_wait_ms=%d tally_ttfb_ms=%d body_read_ms=%d xml_bytes=%d records_matched=%d returned=%d error_category=none",
+		opts.EntityType, opts.Company, opts.SinceAlterID, cleanFrom, cleanTo, offset, limit,
+		cacheHit, metrics.QueueWait.Milliseconds(), metrics.TallyTTFB.Milliseconds(), metrics.BodyRead.Milliseconds(),
+		metrics.XMLBytes, recordsMatched, returned,
+	)
+}
+
+func parseSyncDeltaSnapshot(ent, company string, sinceAlterID int64, raw []byte) (*syncDeltaSnapshot, error) {
+	snap := &syncDeltaSnapshot{
+		companyName: company,
+		entityType:  ent,
 	}
 
 	switch ent {
@@ -351,16 +666,8 @@ func (c *Client) FetchSyncDelta(ctx context.Context, opts SyncDeltaOptions) (*Sy
 		sort.Slice(items, func(i, j int) bool {
 			return strings.ToLower(items[i].Name) < strings.ToLower(items[j].Name)
 		})
-		page, hasMore, nextOff := paginateSyncSlice(items, offset, limit)
-		if len(items) > 0 && resp.CompanyGUID == "" {
-			resp.CompanyName = items[0].Name
-			resp.CompanyGUID = items[0].GUID
-		}
-		resp.TotalMatched = len(items)
-		resp.Returned = len(page)
-		resp.HasMore = hasMore
-		resp.NextOffset = nextOff
-		resp.Items = page
+		snap.items = items
+		snap.totalCount = len(items)
 
 	case "groups":
 		var env struct {
@@ -391,7 +698,7 @@ func (c *Client) FetchSyncDelta(ctx context.Context, opts SyncDeltaOptions) (*Sy
 			if g.Name == "" {
 				continue
 			}
-			if opts.SinceAlterID > 0 && g.AlterID > 0 && g.AlterID <= opts.SinceAlterID {
+			if sinceAlterID > 0 && g.AlterID > 0 && g.AlterID <= sinceAlterID {
 				continue
 			}
 			filtered = append(filtered, g)
@@ -402,19 +709,8 @@ func (c *Client) FetchSyncDelta(ctx context.Context, opts SyncDeltaOptions) (*Sy
 			}
 			return strings.ToLower(filtered[i].Name) < strings.ToLower(filtered[j].Name)
 		})
-		page, hasMore, nextOff := paginateSyncSlice(filtered, offset, limit)
-		var maxAlter int64
-		for _, it := range page {
-			if it.AlterID > maxAlter {
-				maxAlter = it.AlterID
-			}
-		}
-		resp.MaxAlterID = maxAlter
-		resp.TotalMatched = len(filtered)
-		resp.Returned = len(page)
-		resp.HasMore = hasMore
-		resp.NextOffset = nextOff
-		resp.Items = page
+		snap.items = filtered
+		snap.totalCount = len(filtered)
 
 	case "units":
 		var env struct {
@@ -445,7 +741,7 @@ func (c *Client) FetchSyncDelta(ctx context.Context, opts SyncDeltaOptions) (*Sy
 			if u.Name == "" {
 				continue
 			}
-			if opts.SinceAlterID > 0 && u.AlterID > 0 && u.AlterID <= opts.SinceAlterID {
+			if sinceAlterID > 0 && u.AlterID > 0 && u.AlterID <= sinceAlterID {
 				continue
 			}
 			filtered = append(filtered, u)
@@ -456,19 +752,8 @@ func (c *Client) FetchSyncDelta(ctx context.Context, opts SyncDeltaOptions) (*Sy
 			}
 			return strings.ToLower(filtered[i].Name) < strings.ToLower(filtered[j].Name)
 		})
-		page, hasMore, nextOff := paginateSyncSlice(filtered, offset, limit)
-		var maxAlter int64
-		for _, it := range page {
-			if it.AlterID > maxAlter {
-				maxAlter = it.AlterID
-			}
-		}
-		resp.MaxAlterID = maxAlter
-		resp.TotalMatched = len(filtered)
-		resp.Returned = len(page)
-		resp.HasMore = hasMore
-		resp.NextOffset = nextOff
-		resp.Items = page
+		snap.items = filtered
+		snap.totalCount = len(filtered)
 
 	case "godowns":
 		var env struct {
@@ -499,7 +784,7 @@ func (c *Client) FetchSyncDelta(ctx context.Context, opts SyncDeltaOptions) (*Sy
 			if g.Name == "" {
 				continue
 			}
-			if opts.SinceAlterID > 0 && g.AlterID > 0 && g.AlterID <= opts.SinceAlterID {
+			if sinceAlterID > 0 && g.AlterID > 0 && g.AlterID <= sinceAlterID {
 				continue
 			}
 			filtered = append(filtered, g)
@@ -510,19 +795,8 @@ func (c *Client) FetchSyncDelta(ctx context.Context, opts SyncDeltaOptions) (*Sy
 			}
 			return strings.ToLower(filtered[i].Name) < strings.ToLower(filtered[j].Name)
 		})
-		page, hasMore, nextOff := paginateSyncSlice(filtered, offset, limit)
-		var maxAlter int64
-		for _, it := range page {
-			if it.AlterID > maxAlter {
-				maxAlter = it.AlterID
-			}
-		}
-		resp.MaxAlterID = maxAlter
-		resp.TotalMatched = len(filtered)
-		resp.Returned = len(page)
-		resp.HasMore = hasMore
-		resp.NextOffset = nextOff
-		resp.Items = page
+		snap.items = filtered
+		snap.totalCount = len(filtered)
 
 	case "ledgers":
 		var env struct {
@@ -548,7 +822,7 @@ func (c *Client) FetchSyncDelta(ctx context.Context, opts SyncDeltaOptions) (*Sy
 			if l.Name == "" {
 				continue
 			}
-			if opts.SinceAlterID > 0 && l.AlterID > 0 && l.AlterID <= opts.SinceAlterID {
+			if sinceAlterID > 0 && l.AlterID > 0 && l.AlterID <= sinceAlterID {
 				continue
 			}
 			filtered = append(filtered, l)
@@ -562,19 +836,8 @@ func (c *Client) FetchSyncDelta(ctx context.Context, opts SyncDeltaOptions) (*Sy
 			}
 			return strings.ToLower(filtered[i].Name) < strings.ToLower(filtered[j].Name)
 		})
-		page, hasMore, nextOff := paginateSyncSlice(filtered, offset, limit)
-		var maxAlter int64
-		for _, it := range page {
-			if it.AlterID > maxAlter {
-				maxAlter = it.AlterID
-			}
-		}
-		resp.MaxAlterID = maxAlter
-		resp.TotalMatched = len(filtered)
-		resp.Returned = len(page)
-		resp.HasMore = hasMore
-		resp.NextOffset = nextOff
-		resp.Items = page
+		snap.items = filtered
+		snap.totalCount = len(filtered)
 
 	case "stock_items":
 		var env struct {
@@ -620,7 +883,7 @@ func (c *Client) FetchSyncDelta(ctx context.Context, opts SyncDeltaOptions) (*Sy
 			if si.Name == "" {
 				continue
 			}
-			if opts.SinceAlterID > 0 && si.AlterID > 0 && si.AlterID <= opts.SinceAlterID {
+			if sinceAlterID > 0 && si.AlterID > 0 && si.AlterID <= sinceAlterID {
 				continue
 			}
 			filtered = append(filtered, si)
@@ -634,19 +897,8 @@ func (c *Client) FetchSyncDelta(ctx context.Context, opts SyncDeltaOptions) (*Sy
 			}
 			return strings.ToLower(filtered[i].Name) < strings.ToLower(filtered[j].Name)
 		})
-		page, hasMore, nextOff := paginateSyncSlice(filtered, offset, limit)
-		var maxAlter int64
-		for _, it := range page {
-			if it.AlterID > maxAlter {
-				maxAlter = it.AlterID
-			}
-		}
-		resp.MaxAlterID = maxAlter
-		resp.TotalMatched = len(filtered)
-		resp.Returned = len(page)
-		resp.HasMore = hasMore
-		resp.NextOffset = nextOff
-		resp.Items = page
+		snap.items = filtered
+		snap.totalCount = len(filtered)
 
 	case "vouchers":
 		var env struct {
@@ -675,7 +927,7 @@ func (c *Client) FetchSyncDelta(ctx context.Context, opts SyncDeltaOptions) (*Sy
 			v.PartyLedgerName = strings.TrimSpace(v.PartyLedgerName)
 			v.IsCancelled = strings.EqualFold(strings.TrimSpace(v.IsCancelledRaw), "yes")
 			v.IsDeleted = strings.EqualFold(strings.TrimSpace(v.IsDeletedRaw), "yes")
-			if opts.SinceAlterID > 0 && v.AlterID > 0 && v.AlterID <= opts.SinceAlterID {
+			if sinceAlterID > 0 && v.AlterID > 0 && v.AlterID <= sinceAlterID {
 				continue
 			}
 			filtered = append(filtered, v)
@@ -689,30 +941,128 @@ func (c *Client) FetchSyncDelta(ctx context.Context, opts SyncDeltaOptions) (*Sy
 			}
 			return filtered[i].GUID < filtered[j].GUID
 		})
-		page, hasMore, nextOff := paginateSyncSlice(filtered, offset, limit)
-		var maxAlter int64
-		for _, it := range page {
-			if it.AlterID > maxAlter {
-				maxAlter = it.AlterID
-			}
-		}
-		resp.MaxAlterID = maxAlter
-		resp.TotalMatched = len(filtered)
+		snap.items = filtered
+		snap.totalCount = len(filtered)
+	}
+
+	return snap, nil
+}
+
+func buildSyncDeltaPage(snap *syncDeltaSnapshot, opts SyncDeltaOptions, offset, limit int) *SyncDeltaResponse {
+	resp := &SyncDeltaResponse{
+		CompanyName:  snap.companyName,
+		CompanyGUID:  snap.companyGUID,
+		EntityType:   snap.entityType,
+		SinceAlterID: opts.SinceAlterID,
+		TotalMatched: snap.totalCount,
+		Offset:       offset,
+		Limit:        limit,
+	}
+
+	switch items := snap.items.(type) {
+	case []CompanyItem:
+		page, hasMore, nextOff := paginateSyncSlice(items, offset, limit)
 		resp.Returned = len(page)
 		resp.HasMore = hasMore
 		resp.NextOffset = nextOff
-		resp.Items = page
+		resp.Items = slices.Clone(page)
+
+	case []GroupItem:
+		page, hasMore, nextOff := paginateSyncSlice(items, offset, limit)
+		for _, it := range page {
+			if it.AlterID > resp.MaxAlterID {
+				resp.MaxAlterID = it.AlterID
+			}
+		}
+		resp.Returned = len(page)
+		resp.HasMore = hasMore
+		resp.NextOffset = nextOff
+		resp.Items = slices.Clone(page)
+
+	case []UnitItem:
+		page, hasMore, nextOff := paginateSyncSlice(items, offset, limit)
+		for _, it := range page {
+			if it.AlterID > resp.MaxAlterID {
+				resp.MaxAlterID = it.AlterID
+			}
+		}
+		resp.Returned = len(page)
+		resp.HasMore = hasMore
+		resp.NextOffset = nextOff
+		resp.Items = slices.Clone(page)
+
+	case []GodownItem:
+		page, hasMore, nextOff := paginateSyncSlice(items, offset, limit)
+		for _, it := range page {
+			if it.AlterID > resp.MaxAlterID {
+				resp.MaxAlterID = it.AlterID
+			}
+		}
+		resp.Returned = len(page)
+		resp.HasMore = hasMore
+		resp.NextOffset = nextOff
+		resp.Items = slices.Clone(page)
+
+	case []LedgerItem:
+		page, hasMore, nextOff := paginateSyncSlice(items, offset, limit)
+		for _, it := range page {
+			if it.AlterID > resp.MaxAlterID {
+				resp.MaxAlterID = it.AlterID
+			}
+		}
+		resp.Returned = len(page)
+		resp.HasMore = hasMore
+		resp.NextOffset = nextOff
+		resp.Items = slices.Clone(page)
+
+	case []StockItemModel:
+		page, hasMore, nextOff := paginateSyncSlice(items, offset, limit)
+		for _, it := range page {
+			if it.AlterID > resp.MaxAlterID {
+				resp.MaxAlterID = it.AlterID
+			}
+		}
+		resp.Returned = len(page)
+		resp.HasMore = hasMore
+		resp.NextOffset = nextOff
+		resp.Items = slices.Clone(page)
+
+	case []VoucherItem:
+		page, hasMore, nextOff := paginateSyncSlice(items, offset, limit)
+		for _, it := range page {
+			if it.AlterID > resp.MaxAlterID {
+				resp.MaxAlterID = it.AlterID
+			}
+		}
+		resp.Returned = len(page)
+		resp.HasMore = hasMore
+		resp.NextOffset = nextOff
+		resp.Items = slices.Clone(page)
 	}
 
-	return resp, nil
+	return resp
 }
 
-func (c *Client) fetchSyncCompanies(ctx context.Context) ([]CompanyItem, error) {
-	raw, err := c.ExecuteRawXML(ctx, syncCompaniesTemplate)
+func (c *Client) fetchSyncCompaniesCached(ctx context.Context) ([]CompanyItem, error) {
+	if c.syncCache != nil {
+		if comps, ok := c.syncCache.GetCompanies(); ok {
+			return comps, nil
+		}
+	}
+	raw, _, err := c.executeRawXMLWithMeta(ctx, syncCompaniesTemplate, execOptions{
+		Operation: "tally_sync_companies",
+	})
 	if err != nil {
 		return nil, err
 	}
-	return parseSyncCompaniesXML(raw)
+	comps, err := parseSyncCompaniesXML(raw)
+	if err != nil {
+		return nil, err
+	}
+	if c.syncCache != nil && len(comps) > 0 {
+		c.syncCache.SetCompanies(comps)
+	}
+	return comps, nil
 }
 
 func parseSyncCompaniesXML(raw []byte) ([]CompanyItem, error) {

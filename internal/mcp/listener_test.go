@@ -1,11 +1,18 @@
 package mcp_test
 
 import (
+	"bufio"
+	"context"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"testing"
+	"time"
 
+	"tally-mcp/internal/config"
 	"tally-mcp/internal/mcp"
+	"tally-mcp/internal/tally"
 )
 
 func TestBindAvailableListener_Normal(t *testing.T) {
@@ -124,4 +131,112 @@ func TestBindAvailableListener_SequentialIncrement(t *testing.T) {
 	if activePort <= nextPort {
 		t.Errorf("expected activePort > %d, got %d", nextPort, activePort)
 	}
+}
+
+func TestBindAvailableListenerWithRetry_ReclaimsPrimaryPort(t *testing.T) {
+	blocker, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("failed to bind blocker port: %v", err)
+	}
+	port := blocker.Addr().(*net.TCPAddr).Port
+
+	// Release the port after 200ms (simulating previous process finishing shutdown during restart)
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		_ = blocker.Close()
+	}()
+
+	l, _, activePort, changed, err := mcp.BindAvailableListenerWithRetry(fmt.Sprintf("127.0.0.1:%d", port), 2*time.Second)
+	if err != nil {
+		t.Fatalf("BindAvailableListenerWithRetry failed: %v", err)
+	}
+	defer l.Close()
+
+	if changed || activePort != port {
+		t.Fatalf("expected to reclaim primary port %d (changed=false), got port=%d changed=%v", port, activePort, changed)
+	}
+}
+
+func TestRunSSEWithListener_GracefulShutdownClosesActiveSSEConnection(t *testing.T) {
+	listener, addr, _, _, err := mcp.BindAvailableListener("127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("BindAvailableListener failed: %v", err)
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.Server.ListenAddress = addr
+	tallyClient := tally.NewClient(cfg.Tally)
+	defer tallyClient.Close()
+	srv := mcp.NewServer(cfg, tallyClient, "v1.0.31")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	srvDone := make(chan error, 1)
+	go func() {
+		srvDone <- srv.RunSSEWithListener(ctx, listener)
+	}()
+
+	// Open a live long-lived SSE client connection to /sse
+	sseURL := "http://" + addr + "/sse"
+	req, err := http.NewRequest(http.MethodGet, sseURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("failed to connect to /sse: %v", err)
+	}
+	defer resp.Body.Close()
+
+	// Read first SSE event line (endpoint event) to confirm the stream is live
+	reader := bufio.NewReader(resp.Body)
+	lineCh := make(chan string, 1)
+	go func() {
+		line, _ := reader.ReadString('\n')
+		lineCh <- line
+	}()
+	select {
+	case line := <-lineCh:
+		if line == "" {
+			t.Fatalf("expected initial SSE stream data")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for initial SSE event")
+	}
+
+	// Trigger graceful shutdown while SSE client is actively connected
+	start := time.Now()
+	cancel()
+
+	// Active SSE client stream must terminate promptly (not hang until 5s timeout)
+	eofCh := make(chan error, 1)
+	go func() {
+		_, readErr := io.Copy(io.Discard, reader)
+		eofCh <- readErr
+	}()
+
+	select {
+	case <-eofCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("active SSE connection was not closed promptly on shutdown")
+	}
+
+	select {
+	case err := <-srvDone:
+		if err != nil {
+			t.Fatalf("RunSSEWithListener returned unexpected error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("RunSSEWithListener did not finish promptly on shutdown")
+	}
+
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("graceful shutdown took too long (%s); SSE sessions should close immediately", elapsed)
+	}
+
+	// TCP port must be completely released immediately after RunSSEWithListener returns
+	rebound, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatalf("expected TCP port %s to be released immediately after shutdown, got: %v", addr, err)
+	}
+	_ = rebound.Close()
 }

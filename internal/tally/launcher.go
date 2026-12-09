@@ -3,6 +3,7 @@ package tally
 import (
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -93,14 +94,16 @@ func isLocalURL(rawURL string) bool {
 // isConnectionRefused returns true if err indicates Tally's HTTP port is not reachable
 // (as opposed to an established connection timing out on a slow Tally query).
 func isConnectionRefused(err error) bool {
-	if err == nil {
-		return false
+	for cur := err; cur != nil; cur = errors.Unwrap(cur) {
+		s := strings.ToLower(cur.Error())
+		if strings.Contains(s, "connection refused") ||
+			strings.Contains(s, "no connection could be made") ||
+			strings.Contains(s, "actively refused") ||
+			strings.Contains(s, "connectex") {
+			return true
+		}
 	}
-	s := strings.ToLower(err.Error())
-	return strings.Contains(s, "connection refused") ||
-		strings.Contains(s, "no connection could be made") ||
-		strings.Contains(s, "actively refused") ||
-		strings.Contains(s, "connectex")
+	return false
 }
 
 // ExePath returns the configured Tally executable path.

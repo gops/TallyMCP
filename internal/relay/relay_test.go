@@ -1,9 +1,12 @@
 package relay
 
 import (
+	"bufio"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -517,5 +520,141 @@ func TestLoginWithBrowserOptions_CustomOpenURLAndAbortOnError(t *testing.T) {
 	}
 	if creds.UserEmail != "alice@acme.in" || creds.AccessToken != "oauth-access-123" {
 		t.Fatalf("unexpected credentials: %+v", creds)
+	}
+}
+
+func TestClient_GracefulShutdownDrainsInflightAndSendsGoingAway(t *testing.T) {
+	gotRespCh := make(chan RelayEnvelope, 1)
+	gotCloseCodeCh := make(chan uint16, 1)
+	reqStarted := make(chan struct{})
+
+	// Minimal RFC 6455 WebSocket server using httptest + Hijacker
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		secKey := r.Header.Get("Sec-WebSocket-Key")
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			http.Error(w, "hijack unsupported", http.StatusInternalServerError)
+			return
+		}
+		conn, rw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		accept := computeAcceptKey(secKey)
+		_, _ = io.WriteString(rw, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "+accept+"\r\n\r\n")
+		_ = rw.Flush()
+
+		serverWS := &WSConn{conn: conn, reader: bufio.NewReader(rw)}
+
+		// 1. Read initial registration frame
+		if _, _, _, err := serverWS.readFrame(); err != nil {
+			return
+		}
+
+		// 2. Send an unmasked server->client mcp_request text frame
+		reqPayload, _ := json.Marshal(RelayEnvelope{
+			Type:    "mcp_request",
+			ID:      "req-drain-1",
+			Payload: json.RawMessage(`{"jsonrpc":"2.0","id":1,"method":"ping"}`),
+		})
+		var hdr []byte
+		hdr = append(hdr, 0x80|wsOpText)
+		if len(reqPayload) < 126 {
+			hdr = append(hdr, byte(len(reqPayload)))
+		} else {
+			hdr = append(hdr, 126, byte(len(reqPayload)>>8), byte(len(reqPayload)))
+		}
+		_, _ = conn.Write(append(hdr, reqPayload...))
+
+		// 3. Read subsequent frames: expect mcp_response followed by Close(1001)
+		for {
+			_, op, payload, err := serverWS.readFrame()
+			if err != nil {
+				return
+			}
+			switch op {
+			case wsOpText:
+				var env RelayEnvelope
+				if json.Unmarshal(payload, &env) == nil && env.Type == "mcp_response" {
+					gotRespCh <- env
+				}
+			case wsOpClose:
+				if len(payload) >= 2 {
+					gotCloseCodeCh <- binary.BigEndian.Uint16(payload[:2])
+				} else {
+					gotCloseCodeCh <- 0
+				}
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	tmpDir := t.TempDir()
+	credsPath := filepath.Join(tmpDir, "creds.json")
+	wsURL := strings.Replace(srv.URL, "http://", "ws://", 1) + "/ws"
+	if err := SaveCredentials(credsPath, &Credentials{
+		AccessToken:  "valid-tok",
+		RefreshToken: "ref-tok",
+		ExpiresAt:    time.Now().UTC().Add(1 * time.Hour),
+		DeviceID:     "dev-drain",
+		DeviceName:   "PC",
+		UserEmail:    "ops@acme.in",
+		ServerURL:    srv.URL,
+		RelayWSURL:   wsURL,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	dispatch := func(ctx context.Context, body []byte, allowWrites bool) []byte {
+		close(reqStarted)
+		time.Sleep(150 * time.Millisecond)
+		return []byte(`{"jsonrpc":"2.0","id":1,"result":{"ok":true}}`)
+	}
+
+	client := NewClient(credsPath, false, "v1.0.31", dispatch)
+	ctx, cancel := context.WithCancel(context.Background())
+
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- client.Run(ctx)
+	}()
+
+	// Wait until the in-flight MCP request has begun executing, then trigger shutdown
+	select {
+	case <-reqStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for relayed mcp_request to start")
+	}
+
+	cancel()
+
+	select {
+	case resp := <-gotRespCh:
+		if resp.ID != "req-drain-1" {
+			t.Errorf("unexpected mcp_response ID: %q", resp.ID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected in-flight mcp_response to drain before socket close")
+	}
+
+	select {
+	case code := <-gotCloseCodeCh:
+		if code != WSCloseGoingAway {
+			t.Errorf("expected WebSocket close code %d (Going Away), got %d", WSCloseGoingAway, code)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected RFC 6455 Close(1001) frame on shutdown")
+	}
+
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Fatalf("Client.Run returned unexpected error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("Client.Run did not exit promptly after shutdown")
 	}
 }

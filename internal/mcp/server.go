@@ -946,21 +946,44 @@ func (s *Server) RunStdio(ctx context.Context) error {
 			_ = json.NewEncoder(w).Encode(resp)
 		})
 
+		connCtx, cancelConns := context.WithCancel(context.Background())
 		httpServer := &http.Server{
 			Handler:           mux,
 			ReadHeaderTimeout: 10 * time.Second,
+			BaseContext: func(net.Listener) context.Context {
+				return connCtx
+			},
 		}
 
+		httpDone := make(chan struct{})
 		go func() {
-			<-ctx.Done()
-			_ = httpServer.Shutdown(context.Background())
-		}()
-
-		go func() {
+			defer close(httpDone)
 			if serveErr := httpServer.Serve(httpListener); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 				log.Printf("[WARN] Background HTTP file server error: %v", serveErr)
 			}
 		}()
+
+		shutdownHTTP := func() {
+			httpServer.SetKeepAlivesEnabled(false)
+			shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer shutdownCancel()
+			if err := httpServer.Shutdown(shutdownCtx); err != nil {
+				cancelConns()
+				_ = httpServer.Close()
+			} else {
+				cancelConns()
+			}
+			select {
+			case <-httpDone:
+			case <-time.After(1 * time.Second):
+			}
+		}
+
+		go func() {
+			<-ctx.Done()
+			shutdownHTTP()
+		}()
+		defer shutdownHTTP()
 		log.Printf("[INFO] Background HTTP file server active on http://localhost:%d/files/ for PDF delivery.", activePort)
 	} else {
 		log.Printf("[WARN] Could not bind HTTP port for PDF serving: %v (PDFs will still be saved to disk)", err)
@@ -1163,30 +1186,79 @@ func (s *Server) RunSSEWithListener(ctx context.Context, listener net.Listener) 
 		}(), port, port)
 	})
 
+	connCtx, cancelConns := context.WithCancel(context.Background())
+	defer cancelConns()
+
 	httpServer := &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
+		BaseContext: func(net.Listener) context.Context {
+			return connCtx
+		},
 	}
 
-	// Server shutdown channel
+	// Server shutdown channels
 	serverErr := make(chan error, 1)
+	serveDone := make(chan struct{})
 	go func() {
+		defer close(serveDone)
 		log.Printf("[INFO] MCP Server listening on http://%s (Streamable HTTP: http://%s/mcp, SSE: http://%s/sse)", addr, addr, addr)
-		if err := httpServer.Serve(listener); err != nil && err != http.ErrServerClosed {
+		if err := httpServer.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			serverErr <- err
 		}
 	}()
 
 	select {
 	case <-ctx.Done():
-		log.Println("[INFO] Shutting down MCP server...")
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		log.Println("[INFO] Shutting down MCP server and closing active client connections...")
+		httpServer.SetKeepAlivesEnabled(false)
+
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if err := httpServer.Shutdown(shutdownCtx); err != nil {
+
+		// Terminate active SSE and Streamable HTTP sessions immediately so streaming
+		// clients don't stall http.Server.Shutdown until timeout.
+		sseServer.CloseSessions()
+		_ = streamableServer.Shutdown(shutdownCtx)
+
+		shutdownDone := make(chan error, 1)
+		go func() {
+			shutdownDone <- httpServer.Shutdown(shutdownCtx)
+		}()
+
+		// Re-drain any streaming sessions that raced in right before the listener closed.
+		drainTicker := time.NewTicker(25 * time.Millisecond)
+		var shutdownErr error
+	drainLoop:
+		for {
+			select {
+			case shutdownErr = <-shutdownDone:
+				break drainLoop
+			case <-drainTicker.C:
+				sseServer.CloseSessions()
+				streamableServer.CloseSessions(shutdownCtx)
+			case <-shutdownCtx.Done():
+				shutdownErr = shutdownCtx.Err()
+				break drainLoop
+			}
+		}
+		drainTicker.Stop()
+
+		cancelConns()
+		if shutdownErr != nil {
+			log.Printf("[WARN] Graceful HTTP drain timed out (%v); force-closing remaining connections.", shutdownErr)
 			_ = httpServer.Close()
+		}
+
+		// Wait until Serve() has fully returned so the TCP listener is guaranteed released.
+		select {
+		case <-serveDone:
+		case <-time.After(1 * time.Second):
 		}
 		return nil
 	case err := <-serverErr:
+		sseServer.CloseSessions()
+		_ = streamableServer.Shutdown(context.Background())
 		return err
 	}
 }

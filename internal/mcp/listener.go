@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 // ParseHostAndPort splits an input listen address into host and port.
@@ -53,9 +54,40 @@ func ParseHostAndPort(listenAddr string) (string, int) {
 //   - portChanged: true if the active port differs from the initial requested port
 //   - err: nil on success
 func BindAvailableListener(listenAddr string) (net.Listener, string, int, bool, error) {
+	return BindAvailableListenerWithRetry(listenAddr, 0)
+}
+
+// BindAvailableListenerWithRetry behaves like BindAvailableListener, except if primaryRetryWindow > 0
+// and the primary requested port is temporarily busy (e.g. immediately after an auto-update restart
+// while the OS releases the previous process's socket), it retries binding the primary port for up
+// to primaryRetryWindow before falling back to incrementing ports.
+func BindAvailableListenerWithRetry(listenAddr string, primaryRetryWindow time.Duration) (net.Listener, string, int, bool, error) {
 	host, startPort := ParseHostAndPort(listenAddr)
 	if startPort <= 0 || startPort > 65535 {
 		startPort = 8080
+	}
+
+	if primaryRetryWindow > 0 {
+		candidate := fmt.Sprintf("%s:%d", host, startPort)
+		deadline := time.Now().Add(primaryRetryWindow)
+		for attempt := 0; ; attempt++ {
+			l, err := net.Listen("tcp", candidate)
+			if err == nil {
+				if attempt > 0 {
+					log.Printf("[INFO] Reclaimed primary port %d on %s after restart.", startPort, host)
+				} else {
+					log.Printf("[INFO] Successfully bound to primary port %d on %s.", startPort, host)
+				}
+				return l, candidate, startPort, false, nil
+			}
+			if !isAddrInUse(err) {
+				return nil, "", 0, false, fmt.Errorf("binding to %s: %w", candidate, err)
+			}
+			if time.Now().After(deadline) {
+				break
+			}
+			time.Sleep(150 * time.Millisecond)
+		}
 	}
 
 	// Maximum consecutive ports to scan when searching for an open port

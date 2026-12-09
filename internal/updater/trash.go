@@ -13,10 +13,11 @@ import (
 
 var staleUpdateTempRegex = regexp.MustCompile(`^(update|extracted)-[0-9]+\.tmp$`)
 
-// CleanupOldBinary safely moves leftover files from a previous update (such as
-// <exe>.old and stale update-*.tmp / extracted-*.tmp files) to the OS Trash /
-// Recycle Bin. It never permanently deletes files and strictly validates filenames
-// and file types so unrelated files in the directory are never touched.
+// CleanupOldBinary safely cleans up leftover files from a previous update (such as
+// <exe>.old and stale update-*.tmp / extracted-*.tmp files). It tries moving them to
+// the OS Trash / Recycle Bin first and falls back to direct deletion if Trash is
+// unavailable. On Windows, if <exe>.old is momentarily locked while the previous
+// process finishes exiting, a brief background retry completes the cleanup.
 func CleanupOldBinary() {
 	exePath, err := os.Executable()
 	if err != nil {
@@ -25,13 +26,23 @@ func CleanupOldBinary() {
 	if resolved, err := filepath.EvalSymlinks(exePath); err == nil {
 		exePath = resolved
 	}
-	_ = CleanupOldBinaryAt(exePath)
+	if err := CleanupOldBinaryAt(exePath); err != nil {
+		// Retry briefly in background (e.g. if the previous process on Windows took
+		// slightly longer to release its executable image lock during restart).
+		go func(target string) {
+			for attempt := 0; attempt < 15; attempt++ {
+				time.Sleep(time.Second)
+				if retryErr := CleanupOldBinaryAt(target); retryErr == nil {
+					return
+				}
+			}
+		}(exePath)
+	}
 }
 
-// CleanupOldBinaryAt safely moves leftover update files associated with exePath
-// to the OS Trash / Recycle Bin.
+// CleanupOldBinaryAt safely cleans up leftover update files associated with exePath.
 func CleanupOldBinaryAt(exePath string) error {
-	return cleanupOldBinaryInDir(exePath, MoveToTrashWithRetry)
+	return cleanupOldBinaryInDir(exePath, MoveToTrashWithRetry, removeFileWithRetry)
 }
 
 // MoveToTrashWithRetry attempts MoveToTrash with brief retries on transient lock errors
@@ -53,7 +64,7 @@ func MoveToTrashWithRetry(path string) error {
 	return err
 }
 
-func cleanupOldBinaryInDir(exePath string, trashFn func(string) error) error {
+func cleanupOldBinaryInDir(exePath string, trashFn func(string) error, fallbackRemoveFn func(string) error) error {
 	if exePath == "" || trashFn == nil {
 		return nil
 	}
@@ -69,6 +80,7 @@ func cleanupOldBinaryInDir(exePath string, trashFn func(string) error) error {
 	}
 
 	expectedOldName := exeName + ".old"
+	expectedLockName := exeName + ".update.lock"
 	var firstErr error
 
 	for _, entry := range entries {
@@ -78,6 +90,14 @@ func cleanupOldBinaryInDir(exePath string, trashFn func(string) error) error {
 		// Reject symlinks and directories immediately via Lstat
 		fi, lerr := os.Lstat(candidate)
 		if lerr != nil || fi.IsDir() || !fi.Mode().IsRegular() || fi.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+
+		// Clean up stale update lockfiles left by a hard crash
+		if namesMatch(name, expectedLockName) {
+			if time.Since(fi.ModTime()) > staleLockAge {
+				_ = os.Remove(candidate)
+			}
 			continue
 		}
 
@@ -95,10 +115,23 @@ func cleanupOldBinaryInDir(exePath string, trashFn func(string) error) error {
 		}
 
 		if err := trashFn(candidate); err != nil {
-			if firstErr == nil {
-				firstErr = fmt.Errorf("moving %s to trash: %w", candidate, err)
+			// Fall back to direct removal when OS Trash / Recycle Bin is unavailable
+			if fallbackRemoveFn != nil {
+				if rmErr := fallbackRemoveFn(candidate); rmErr == nil {
+					if isOldExe {
+						log.Printf("[INFO] Removed previous executable %s (trash unavailable: %v)", candidate, err)
+					} else {
+						log.Printf("[INFO] Deleted stale update temp file %s", candidate)
+					}
+					continue
+				} else {
+					err = fmt.Errorf("trash failed (%v) and direct removal failed: %w", err, rmErr)
+				}
 			}
-			log.Printf("[WARN] Could not move old update file %s to trash: %v", candidate, err)
+			if firstErr == nil {
+				firstErr = fmt.Errorf("cleaning up %s: %w", candidate, err)
+			}
+			log.Printf("[WARN] Could not clean up old update file %s: %v", candidate, err)
 		} else if isOldExe {
 			log.Printf("[INFO] Moved previous executable %s to trash", candidate)
 		}

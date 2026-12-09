@@ -5,11 +5,14 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"os"
 	"path/filepath"
 	"slices"
@@ -131,24 +134,33 @@ type Client struct {
 	baseURL               string
 	httpClient            *http.Client
 	quickClient           *http.Client
+	dialTimeout           time.Duration // Short TCP dial timeout for fast unreachable detection
+	queryTimeout          time.Duration // Default request timeout for standard Tally queries
+	syncTimeout           time.Duration // Extended request timeout for heavy sync queries (tally_sync_delta)
 	defaultCompany        string
-	querySem              chan struct{} // Capacity 1: guarantees strictly 1 query executing at any time (no parallel queries to Tally)
-	queueSem              chan struct{} // Capacity MaxQueueSize: buffers incoming queries before dropping/rejecting
-	throttleDuration      time.Duration // Cooldown sleep between consecutive queries
-	cache                 *MemoryCache  // In-memory TTL cache for instant lookup of static/master data
-	flight                Singleflight  // Coalesces concurrent identical cache misses
-	exePath               string        // Path to Tally executable
-	autoStart             bool          // Automatically start Tally if not running
-	lockedBeforeDate      string        // Period lock cutoff date (YYYYMMDD)
-	auditLogFile          string        // Optional JSONL audit log path
-	strictAccountingRules bool          // Enforce voucher-type/ledger-nature rules as errors
-	launchMu              sync.Mutex    // Protects process start concurrency
-	runningMu             sync.Mutex    // Protects cached IsRunning state for /health
+	querySem              chan struct{}      // Capacity 1: guarantees strictly 1 query executing at any time (no parallel queries to Tally)
+	queueSem              chan struct{}      // Capacity MaxQueueSize: buffers incoming queries before dropping/rejecting
+	throttleDuration      time.Duration      // Cooldown sleep between consecutive queries
+	cache                 *MemoryCache       // In-memory TTL cache for instant lookup of static/master data
+	syncCache             *syncSnapshotCache // Short-TTL, memory-bounded pagination snapshot cache for tally_sync_delta
+	flight                Singleflight       // Coalesces concurrent identical cache misses
+	exePath               string             // Path to Tally executable
+	autoStart             bool               // Automatically start Tally if not running
+	lockedBeforeDate      string             // Period lock cutoff date (YYYYMMDD)
+	auditLogFile          string             // Optional JSONL audit log path
+	strictAccountingRules bool               // Enforce voucher-type/ledger-nature rules as errors
+	activeOpMu            sync.Mutex         // Protects activeOp and activeOpStartedAt
+	activeOp              string
+	activeOpStartedAt     time.Time
+	logMu                 sync.RWMutex
+	logf                  func(format string, args ...any)
+	launchMu              sync.Mutex // Protects process start concurrency
+	runningMu             sync.Mutex // Protects cached IsRunning state for /health
 	runningCached         bool
 	runningCheckedAt      time.Time
 	runningCacheTTL       time.Duration
-	auditMu               sync.Mutex    // Protects auditLogs slice & auditLogFile
-	auditLogs             []AuditEntry  // Recent structured audit records
+	auditMu               sync.Mutex   // Protects auditLogs slice & auditLogFile
+	auditLogs             []AuditEntry // Recent structured audit records
 	idempotencyMu         sync.Mutex
 	idempotencyResults    map[string]idempotencyEntry
 	recentPosts           map[string]time.Time
@@ -159,11 +171,43 @@ type idempotencyEntry struct {
 	createdAt time.Time
 }
 
+type execOptions struct {
+	Operation string
+	Params    string
+	Timeout   time.Duration
+}
+
+type execMetrics struct {
+	QueueWait time.Duration
+	TallyTTFB time.Duration
+	BodyRead  time.Duration
+	TotalTime time.Duration
+	XMLBytes  int
+}
+
 // NewClient creates a new Tally XML Client.
 func NewClient(cfg config.TallyConfig) *Client {
-	timeout := time.Duration(cfg.TimeoutSeconds) * time.Second
-	if timeout <= 0 {
-		timeout = 30 * time.Second
+	dialTimeout := time.Duration(cfg.DialTimeoutSeconds) * time.Second
+	if dialTimeout <= 0 {
+		dialTimeout = 5 * time.Second
+	}
+
+	queryTimeout := time.Duration(cfg.TimeoutSeconds) * time.Second
+	if queryTimeout <= 0 {
+		queryTimeout = 30 * time.Second
+	}
+
+	syncTimeout := time.Duration(cfg.SyncTimeoutSeconds) * time.Second
+	if syncTimeout <= 0 {
+		syncTimeout = 120 * time.Second
+		if queryTimeout > syncTimeout {
+			syncTimeout = queryTimeout
+		}
+	}
+
+	syncCacheTTL := time.Duration(cfg.SyncCacheTTLSeconds) * time.Second
+	if syncCacheTTL <= 0 {
+		syncCacheTTL = defaultSyncCacheTTL
 	}
 
 	url := strings.TrimRight(cfg.URL, "/")
@@ -195,39 +239,117 @@ func NewClient(cfg config.TallyConfig) *Client {
 	transport := &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
 		DialContext: (&net.Dialer{
-			Timeout:   10 * time.Second,
+			Timeout:   dialTimeout,
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
 		MaxIdleConns:          16,
 		MaxIdleConnsPerHost:   4,
 		IdleConnTimeout:       60 * time.Second,
-		TLSHandshakeTimeout:   10 * time.Second,
+		TLSHandshakeTimeout:   dialTimeout,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
 
 	return &Client{
 		baseURL: url,
 		httpClient: &http.Client{
-			Timeout:   timeout,
+			// Per-request timeout is enforced via context inside doHTTPWithMeta so standard queries
+			// and heavy sync queries use independent deadlines with accurate phase diagnostics.
 			Transport: transport,
 		},
 		quickClient: &http.Client{
 			Timeout:   3 * time.Second,
 			Transport: transport,
 		},
+		dialTimeout:           dialTimeout,
+		queryTimeout:          queryTimeout,
+		syncTimeout:           syncTimeout,
 		defaultCompany:        cfg.DefaultCompany,
 		querySem:              make(chan struct{}, 1),
 		queueSem:              make(chan struct{}, maxQueueSize),
 		throttleDuration:      time.Duration(throttleMs) * time.Millisecond,
 		cache:                 cache,
+		syncCache:             newSyncSnapshotCache(syncCacheTTL, defaultSyncCacheMaxEntries, defaultSyncCacheMaxBytes),
 		exePath:               cfg.ExePath,
 		autoStart:             cfg.AutoStart,
 		lockedBeforeDate:      strings.TrimSpace(cfg.LockedBeforeDate),
 		auditLogFile:          strings.TrimSpace(cfg.AuditLogFile),
 		strictAccountingRules: cfg.StrictAccountingRules,
+		logf:                  log.Printf,
 		runningCacheTTL:       5 * time.Second,
 		idempotencyResults:    make(map[string]idempotencyEntry),
 		recentPosts:           make(map[string]time.Time),
+	}
+}
+
+// Close releases idle HTTP keep-alive connections held by the Tally client.
+func (c *Client) Close() {
+	if c == nil {
+		return
+	}
+	if c.httpClient != nil {
+		c.httpClient.CloseIdleConnections()
+	}
+	if c.quickClient != nil {
+		c.quickClient.CloseIdleConnections()
+	}
+}
+
+// SetLogger overrides the logger function used for Tally client metrics and debug diagnostics.
+func (c *Client) SetLogger(fn func(format string, args ...any)) {
+	c.logMu.Lock()
+	if fn == nil {
+		c.logf = log.Printf
+	} else {
+		c.logf = fn
+	}
+	c.logMu.Unlock()
+}
+
+func (c *Client) logPrintf(format string, args ...any) {
+	c.logMu.RLock()
+	fn := c.logf
+	c.logMu.RUnlock()
+	if fn != nil {
+		fn(format, args...)
+	}
+}
+
+// DialTimeout returns the configured TCP dial timeout for connecting to Tally.
+func (c *Client) DialTimeout() time.Duration {
+	return c.dialTimeout
+}
+
+// QueryTimeout returns the configured timeout for standard Tally queries.
+func (c *Client) QueryTimeout() time.Duration {
+	return c.queryTimeout
+}
+
+// SyncTimeout returns the configured timeout for heavy sync queries (tally_sync_delta).
+func (c *Client) SyncTimeout() time.Duration {
+	return c.syncTimeout
+}
+
+// SetSyncTimeout overrides the timeout used for heavy sync queries (primarily for testing).
+func (c *Client) SetSyncTimeout(d time.Duration) {
+	if d > 0 {
+		c.syncTimeout = d
+	}
+}
+
+// SetQueryTimeout overrides the default timeout used for standard queries (primarily for testing).
+func (c *Client) SetQueryTimeout(d time.Duration) {
+	if d > 0 {
+		c.queryTimeout = d
+	}
+}
+
+// StartCacheCleanup launches periodic expiration pruning for both master-data and sync snapshot caches.
+func (c *Client) StartCacheCleanup(ctx context.Context) {
+	if c.cache != nil {
+		c.cache.StartCleanup(ctx, 0)
+	}
+	if c.syncCache != nil {
+		c.syncCache.StartCleanup(ctx, time.Minute)
 	}
 }
 
@@ -247,10 +369,14 @@ func (c *Client) Cache() *MemoryCache {
 	return c.cache
 }
 
-// InvalidateCache clears cached entries matching prefix (or all entries if prefix is empty).
+// InvalidateCache clears cached entries matching prefix (or all entries if prefix is empty),
+// and invalidates any cached sync_delta pagination snapshots so writes are immediately visible.
 func (c *Client) InvalidateCache(prefix string) {
 	if c.cache != nil {
 		c.cache.Invalidate(prefix)
+	}
+	if c.syncCache != nil {
+		c.syncCache.InvalidateAll()
 	}
 }
 
@@ -274,12 +400,88 @@ func (c *Client) IsBusy() bool {
 	return len(c.querySem) > 0
 }
 
+func (c *Client) setActiveOp(op string) {
+	c.activeOpMu.Lock()
+	c.activeOp = op
+	c.activeOpStartedAt = time.Now()
+	c.activeOpMu.Unlock()
+}
+
+func (c *Client) clearActiveOp() {
+	c.activeOpMu.Lock()
+	c.activeOp = ""
+	c.activeOpStartedAt = time.Time{}
+	c.activeOpMu.Unlock()
+}
+
+func (c *Client) currentActiveOp() (string, time.Duration) {
+	c.activeOpMu.Lock()
+	op := c.activeOp
+	started := c.activeOpStartedAt
+	c.activeOpMu.Unlock()
+	if op == "" || started.IsZero() {
+		return op, 0
+	}
+	return op, time.Since(started)
+}
+
+func effectiveBudget(ctx context.Context, reqTimeout time.Duration) time.Duration {
+	if deadline, ok := ctx.Deadline(); ok {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return 0
+		}
+		if reqTimeout <= 0 || rem < reqTimeout {
+			return rem
+		}
+	}
+	return reqTimeout
+}
+
 // ExecuteRawXML sends an XML string to Tally and returns the raw response bytes.
 // It guarantees serial execution (no parallel queries) to prevent overloading Tally ERP / TallyPrime,
 // buffering concurrent queries in a bounded queue up to MaxQueueSize.
 func (c *Client) ExecuteRawXML(ctx context.Context, xmlContent string) ([]byte, error) {
+	body, _, err := c.executeRawXMLWithMeta(ctx, xmlContent, execOptions{})
+	return body, err
+}
+
+func (c *Client) executeRawXMLWithMeta(ctx context.Context, xmlContent string, opts execOptions) ([]byte, execMetrics, error) {
+	var metrics execMetrics
+	opName := strings.TrimSpace(opts.Operation)
+	if opName == "" {
+		opName = deriveXMLOperationName(xmlContent)
+	}
+	reqTimeout := opts.Timeout
+	if reqTimeout <= 0 {
+		reqTimeout = c.queryTimeout
+	}
+	if reqTimeout <= 0 {
+		reqTimeout = 30 * time.Second
+	}
+	reportedTimeout := effectiveBudget(ctx, reqTimeout)
+
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		if errors.Is(err, context.DeadlineExceeded) {
+			heldBy, heldFor := c.currentActiveOp()
+			msg := fmt.Sprintf("request timed out before entering TallyMCP queue at %s", c.baseURL)
+			if heldBy != "" {
+				msg = fmt.Sprintf("request timed out waiting in TallyMCP local queue behind in-flight Tally request (held_by=%s, held_for=%s) at %s", heldBy, formatDiagDuration(heldFor), c.baseURL)
+			}
+			return nil, metrics, &TallyError{
+				Code:      ErrCodeQueueTimeout,
+				Message:   msg,
+				Operation: opName,
+				Params:    opts.Params,
+				Endpoint:  c.baseURL,
+				Phase:     PhaseQueue,
+				Timeout:   reportedTimeout,
+				HeldBy:    heldBy,
+				HeldFor:   heldFor,
+				Cause:     err,
+			}
+		}
+		return nil, metrics, err
 	}
 
 	// Pre-flight Guard: Validate and sanitize XML before dispatching to Tally.
@@ -287,84 +489,390 @@ func (c *Client) ExecuteRawXML(ctx context.Context, xmlContent string) ([]byte, 
 	// before they reach Tally's C++ core, preventing fatal "Can not understand, bad formula" crashes.
 	safeXML, err := ValidateAndSanitizeTallyXML(xmlContent)
 	if err != nil {
-		return nil, fmt.Errorf("pre-flight XML guard: %w", err)
+		return nil, metrics, fmt.Errorf("pre-flight XML guard: %w", err)
 	}
+
+	queueStart := time.Now()
 
 	// Step 1: Request a slot in the incoming query buffer
 	select {
 	case c.queueSem <- struct{}{}:
 		defer func() { <-c.queueSem }()
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		queueWait := time.Since(queueStart)
+		metrics.QueueWait = queueWait
+		metrics.TotalTime = queueWait
+		return nil, metrics, c.makeQueueWaitError(ctx.Err(), opName, opts.Params, queueWait, reportedTimeout)
 	default:
-		return nil, fmt.Errorf("tally query buffer is full (%d requests waiting); please try again shortly", cap(c.queueSem))
+		heldBy, heldFor := c.currentActiveOp()
+		msg := fmt.Sprintf("tally query buffer is full (%d requests waiting) at %s", cap(c.queueSem), c.baseURL)
+		if heldBy != "" {
+			msg = fmt.Sprintf("tally query buffer is full (%d requests waiting; held_by=%s, held_for=%s) at %s", cap(c.queueSem), heldBy, formatDiagDuration(heldFor), c.baseURL)
+		}
+		return nil, metrics, &TallyError{
+			Code:      ErrCodeQueueTimeout,
+			Message:   msg + " (request timed out / rejected)",
+			Operation: opName,
+			Params:    opts.Params,
+			Endpoint:  c.baseURL,
+			Phase:     PhaseQueue,
+			Timeout:   reportedTimeout,
+			HeldBy:    heldBy,
+			HeldFor:   heldFor,
+		}
 	}
 
 	// Step 2: Acquire the single query execution slot (guarantees NO parallel queries reach Tally)
+	waitCtx, waitCancel := context.WithTimeout(ctx, reqTimeout)
 	select {
 	case c.querySem <- struct{}{}:
+		waitCancel()
+		metrics.QueueWait = time.Since(queueStart)
+		c.setActiveOp(opName)
 		defer func() {
 			if c.throttleDuration > 0 {
 				time.Sleep(c.throttleDuration)
 			}
+			c.clearActiveOp()
 			<-c.querySem
 		}()
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	case <-waitCtx.Done():
+		waitCancel()
+		queueWait := time.Since(queueStart)
+		metrics.QueueWait = queueWait
+		metrics.TotalTime = queueWait
+		cause := waitCtx.Err()
+		if ctx.Err() != nil {
+			cause = ctx.Err()
+		}
+		return nil, metrics, c.makeQueueWaitError(cause, opName, opts.Params, queueWait, reportedTimeout)
 	}
 
 	// Step 3: Execute the HTTP request against Tally
-	body, err := c.doHTTP(ctx, safeXML)
+	body, httpMetrics, err := c.doHTTPWithMeta(ctx, safeXML, opName, opts.Params, reqTimeout, metrics.QueueWait)
 	if err != nil && c.autoStart && isConnectionRefused(err) {
 		startRes, startErr := c.EnsureRunning(ctx, 30*time.Second)
 		if startErr == nil && startRes != nil && startRes.Connected {
-			body, err = c.doHTTP(ctx, safeXML)
+			body, httpMetrics, err = c.doHTTPWithMeta(ctx, safeXML, opName, opts.Params, reqTimeout, metrics.QueueWait)
 		}
 	}
+	metrics.TallyTTFB = httpMetrics.TallyTTFB
+	metrics.BodyRead = httpMetrics.BodyRead
+	metrics.XMLBytes = httpMetrics.XMLBytes
+	metrics.TotalTime = httpMetrics.TotalTime
 	if err == nil && IsMutatingXML(safeXML) {
 		c.InvalidateCache("")
 	}
-	return body, err
+	return body, metrics, err
 }
 
-func (c *Client) doHTTP(ctx context.Context, xmlContent string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL, strings.NewReader(xmlContent))
+func (c *Client) makeQueueWaitError(cause error, opName, params string, queueWait, reportedTimeout time.Duration) *TallyError {
+	heldBy, heldFor := c.currentActiveOp()
+	if errors.Is(cause, context.Canceled) {
+		return &TallyError{
+			Code:      ErrCodeCanceled,
+			Message:   fmt.Sprintf("Tally request canceled while waiting in local queue at %s", c.baseURL),
+			Operation: opName,
+			Params:    params,
+			Endpoint:  c.baseURL,
+			Phase:     PhaseQueue,
+			Elapsed:   queueWait,
+			Timeout:   reportedTimeout,
+			QueueWait: queueWait,
+			HeldBy:    heldBy,
+			HeldFor:   heldFor,
+			Cause:     cause,
+		}
+	}
+	msg := fmt.Sprintf("request timed out waiting in TallyMCP local queue behind another in-flight Tally request at %s", c.baseURL)
+	if heldBy != "" {
+		msg = fmt.Sprintf("request timed out waiting in TallyMCP local queue behind in-flight Tally request (held_by=%s, held_for=%s) at %s", heldBy, formatDiagDuration(heldFor), c.baseURL)
+	}
+	return &TallyError{
+		Code:      ErrCodeQueueTimeout,
+		Message:   msg,
+		Operation: opName,
+		Params:    params,
+		Endpoint:  c.baseURL,
+		Phase:     PhaseQueue,
+		Elapsed:   queueWait,
+		Timeout:   reportedTimeout,
+		QueueWait: queueWait,
+		HeldBy:    heldBy,
+		HeldFor:   heldFor,
+		Cause:     cause,
+	}
+}
+
+func (c *Client) doHTTPWithMeta(ctx context.Context, xmlContent, opName, params string, reqTimeout, queueWait time.Duration) ([]byte, execMetrics, error) {
+	var metrics execMetrics
+	metrics.QueueWait = queueWait
+
+	httpStart := time.Now()
+	reportedTimeout := effectiveBudget(ctx, reqTimeout)
+
+	reqCtx, cancel := context.WithTimeout(ctx, reqTimeout)
+	defer cancel()
+
+	var (
+		traceMu         sync.Mutex
+		dialStarted     bool
+		dialDone        bool
+		dialErr         error
+		gotConn         bool
+		firstRespByteAt time.Time
+	)
+	trace := &httptrace.ClientTrace{
+		ConnectStart: func(_, _ string) {
+			traceMu.Lock()
+			dialStarted = true
+			traceMu.Unlock()
+		},
+		ConnectDone: func(_, _ string, err error) {
+			traceMu.Lock()
+			dialDone = true
+			dialErr = err
+			traceMu.Unlock()
+		},
+		GotConn: func(_ httptrace.GotConnInfo) {
+			traceMu.Lock()
+			gotConn = true
+			traceMu.Unlock()
+		},
+		GotFirstResponseByte: func() {
+			traceMu.Lock()
+			if firstRespByteAt.IsZero() {
+				firstRespByteAt = time.Now()
+			}
+			traceMu.Unlock()
+		},
+	}
+	tracedCtx := httptrace.WithClientTrace(reqCtx, trace)
+
+	req, err := http.NewRequestWithContext(tracedCtx, http.MethodPost, c.baseURL, strings.NewReader(xmlContent))
 	if err != nil {
-		return nil, fmt.Errorf("creating http request: %w", err)
+		return nil, metrics, fmt.Errorf("creating http request: %w", err)
 	}
 
 	req.Header.Set("Content-Type", "text/xml;charset=utf-8")
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("connecting to Tally at %s: %w (ensure Tally is running and port 9000 is open)", c.baseURL, err)
+		httpElapsed := time.Since(httpStart)
+		totalElapsed := queueWait + httpElapsed
+		metrics.TotalTime = totalElapsed
+
+		traceMu.Lock()
+		dStarted := dialStarted
+		dDone := dialDone
+		dErr := dialErr
+		connected := gotConn
+		traceMu.Unlock()
+
+		isDialFailure := (dErr != nil && !connected) ||
+			(dStarted && !dDone && !connected) ||
+			isDialNetError(err) ||
+			isConnectionRefused(err)
+
+		if isDialFailure {
+			dialReported := reportedTimeout
+			if c.dialTimeout > 0 && (dialReported == 0 || c.dialTimeout < dialReported) {
+				dialReported = c.dialTimeout
+			}
+			var msg string
+			switch {
+			case isConnectionRefused(err) || isConnectionRefused(dErr):
+				msg = fmt.Sprintf("Tally is not running or XML port is closed at %s (connection refused; ensure Tally is running and XML server port is open)", c.baseURL)
+			case isTimeoutError(err) || isTimeoutError(dErr) || errors.Is(reqCtx.Err(), context.DeadlineExceeded):
+				msg = fmt.Sprintf("Tally is not running or XML port is unreachable at %s (TCP dial timeout; ensure Tally is running and XML server port is open)", c.baseURL)
+			default:
+				msg = fmt.Sprintf("Tally is unreachable at %s (%v; ensure Tally is running and XML server port is open)", c.baseURL, err)
+			}
+			return nil, metrics, &TallyError{
+				Code:          ErrCodeUnreachable,
+				Message:       msg,
+				Operation:     opName,
+				Params:        params,
+				Endpoint:      c.baseURL,
+				Phase:         PhaseDial,
+				Elapsed:       totalElapsed,
+				Timeout:       dialReported,
+				QueueWait:     queueWait,
+				BytesReceived: 0,
+				Cause:         err,
+			}
+		}
+
+		if errors.Is(reqCtx.Err(), context.DeadlineExceeded) || isTimeoutError(err) {
+			metrics.TallyTTFB = httpElapsed
+			msg := fmt.Sprintf("Tally is reachable at %s, but the query timed out while awaiting response headers (possible causes: large date range/voucher volume, Tally busy with another operation, or modal dialog open in Tally UI)", c.baseURL)
+			return nil, metrics, &TallyError{
+				Code:          ErrCodeQueryTimeout,
+				Message:       msg,
+				Operation:     opName,
+				Params:        params,
+				Endpoint:      c.baseURL,
+				Phase:         PhaseAwaitingHeaders,
+				Elapsed:       totalElapsed,
+				Timeout:       reportedTimeout,
+				QueueWait:     queueWait,
+				BytesReceived: 0,
+				Cause:         err,
+			}
+		}
+
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return nil, metrics, &TallyError{
+				Code:          ErrCodeCanceled,
+				Message:       fmt.Sprintf("Tally request canceled while awaiting response headers at %s", c.baseURL),
+				Operation:     opName,
+				Params:        params,
+				Endpoint:      c.baseURL,
+				Phase:         PhaseAwaitingHeaders,
+				Elapsed:       totalElapsed,
+				Timeout:       reportedTimeout,
+				QueueWait:     queueWait,
+				BytesReceived: 0,
+				Cause:         ctx.Err(),
+			}
+		}
+
+		return nil, metrics, &TallyError{
+			Code:          ErrCodeHTTPError,
+			Message:       fmt.Sprintf("Tally request failed while awaiting response headers at %s: %v", c.baseURL, err),
+			Operation:     opName,
+			Params:        params,
+			Endpoint:      c.baseURL,
+			Phase:         PhaseAwaitingHeaders,
+			Elapsed:       totalElapsed,
+			Timeout:       reportedTimeout,
+			QueueWait:     queueWait,
+			BytesReceived: 0,
+			Cause:         err,
+		}
 	}
 	defer resp.Body.Close()
 
+	headersAt := time.Now()
+	traceMu.Lock()
+	fbAt := firstRespByteAt
+	traceMu.Unlock()
+	if !fbAt.IsZero() && fbAt.After(httpStart) {
+		metrics.TallyTTFB = fbAt.Sub(httpStart)
+	} else {
+		metrics.TallyTTFB = headersAt.Sub(httpStart)
+	}
+
+	bodyStart := time.Now()
 	const maxTallyResponseBytes = 64 * 1024 * 1024 // 64 MiB safety cap
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxTallyResponseBytes+1))
+	metrics.BodyRead = time.Since(bodyStart)
+	metrics.XMLBytes = len(body)
+	metrics.TotalTime = queueWait + time.Since(httpStart)
 	if err != nil {
-		return nil, fmt.Errorf("reading Tally response: %w", err)
+		if errors.Is(reqCtx.Err(), context.DeadlineExceeded) || isTimeoutError(err) {
+			msg := fmt.Sprintf("Tally is reachable at %s, but the query timed out while reading response body (possible causes: large date range/voucher volume, Tally busy with another operation, or modal dialog open in Tally UI)", c.baseURL)
+			return nil, metrics, &TallyError{
+				Code:          ErrCodeQueryTimeout,
+				Message:       msg,
+				Operation:     opName,
+				Params:        params,
+				Endpoint:      c.baseURL,
+				Phase:         PhaseReadingBody,
+				Elapsed:       metrics.TotalTime,
+				Timeout:       reportedTimeout,
+				QueueWait:     queueWait,
+				BytesReceived: len(body),
+				Cause:         err,
+			}
+		}
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return nil, metrics, &TallyError{
+				Code:          ErrCodeCanceled,
+				Message:       fmt.Sprintf("Tally request canceled while reading response body at %s", c.baseURL),
+				Operation:     opName,
+				Params:        params,
+				Endpoint:      c.baseURL,
+				Phase:         PhaseReadingBody,
+				Elapsed:       metrics.TotalTime,
+				Timeout:       reportedTimeout,
+				QueueWait:     queueWait,
+				BytesReceived: len(body),
+				Cause:         ctx.Err(),
+			}
+		}
+		return nil, metrics, &TallyError{
+			Code:          ErrCodeHTTPError,
+			Message:       fmt.Sprintf("reading Tally response body at %s failed: %v", c.baseURL, err),
+			Operation:     opName,
+			Params:        params,
+			Endpoint:      c.baseURL,
+			Phase:         PhaseReadingBody,
+			Elapsed:       metrics.TotalTime,
+			Timeout:       reportedTimeout,
+			QueueWait:     queueWait,
+			BytesReceived: len(body),
+			Cause:         err,
+		}
 	}
 	if len(body) > maxTallyResponseBytes {
-		return nil, fmt.Errorf("Tally response exceeded %d MB limit; narrow date range or filter criteria", maxTallyResponseBytes/(1024*1024))
+		return nil, metrics, &TallyError{
+			Code:          ErrCodeResponseTooLarge,
+			Message:       fmt.Sprintf("Tally response exceeded %d MB limit at %s; narrow date range or filter criteria", maxTallyResponseBytes/(1024*1024), c.baseURL),
+			Operation:     opName,
+			Params:        params,
+			Endpoint:      c.baseURL,
+			Phase:         PhaseReadingBody,
+			Elapsed:       metrics.TotalTime,
+			Timeout:       reportedTimeout,
+			QueueWait:     queueWait,
+			BytesReceived: len(body),
+		}
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		snippet := strings.TrimSpace(string(body))
-		if len(snippet) > 256 {
-			snippet = snippet[:256] + "..."
+		snippet := truncateSnippet(body, 200)
+		return nil, metrics, &TallyError{
+			Code:            ErrCodeHTTPError,
+			Message:         fmt.Sprintf("Tally HTTP %d %s at %s", resp.StatusCode, http.StatusText(resp.StatusCode), c.baseURL),
+			Operation:       opName,
+			Params:          params,
+			Endpoint:        c.baseURL,
+			Phase:           PhaseTallyResponse,
+			Elapsed:         metrics.TotalTime,
+			Timeout:         reportedTimeout,
+			QueueWait:       queueWait,
+			BytesReceived:   len(body),
+			ResponseSnippet: snippet,
 		}
-		return nil, fmt.Errorf("tally HTTP %d %s: %s", resp.StatusCode, http.StatusText(resp.StatusCode), snippet)
 	}
 
 	body = SanitizeTallyResponseXML(body)
 
 	if err := CheckTallyError(body); err != nil {
-		return body, err
+		code := ErrCodeXMLError
+		msg := fmt.Sprintf("Tally XML error at %s: %v", c.baseURL, err)
+		if isCompanyNotLoadedError(err.Error()) {
+			code = ErrCodeCompanyNotLoaded
+			msg = fmt.Sprintf("Tally company not loaded at %s: %v", c.baseURL, err)
+		}
+		return body, metrics, &TallyError{
+			Code:            code,
+			Message:         msg,
+			Operation:       opName,
+			Params:          params,
+			Endpoint:        c.baseURL,
+			Phase:           PhaseTallyResponse,
+			Elapsed:         metrics.TotalTime,
+			Timeout:         reportedTimeout,
+			QueueWait:       queueWait,
+			BytesReceived:   len(body),
+			ResponseSnippet: truncateSnippet(body, 200),
+			Cause:           err,
+		}
 	}
 
-	return body, nil
+	return body, metrics, nil
 }
 
 // Ping checks if Tally is reachable and returns server status along with loaded companies.

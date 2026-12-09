@@ -30,8 +30,17 @@ tally:
   #   - Tally ERP 9: F12 (Configure) -> Advanced Configuration -> Tally is acting as: Both -> Port: 9000
   url: "http://localhost:9000"
 
-  # Request timeout in seconds for Tally responses
+  # TCP dial timeout in seconds (fails fast if Tally is not running or port is closed)
+  dial_timeout_seconds: 5
+
+  # Request timeout in seconds for standard Tally responses
   timeout_seconds: 30
+
+  # Request timeout in seconds for heavy sync queries (e.g. tally_sync_delta; keep below 1ERP's 180s relay cap)
+  sync_timeout_seconds: 120
+
+  # Snapshot cache TTL in seconds for paginated tally_sync_delta calls
+  sync_cache_ttl_seconds: 180
 
   # Specific company name (leave empty to query whichever company is currently open in Tally)
   default_company: ""

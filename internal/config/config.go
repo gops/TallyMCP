@@ -51,8 +51,14 @@ type ServerConfig struct {
 type TallyConfig struct {
 	// URL is the HTTP endpoint of Tally (default "http://localhost:9000").
 	URL string `yaml:"url"`
-	// TimeoutSeconds is the HTTP timeout for Tally requests.
+	// DialTimeoutSeconds is the TCP dial timeout for connecting to Tally (default: 5).
+	DialTimeoutSeconds int `yaml:"dial_timeout_seconds"`
+	// TimeoutSeconds is the HTTP timeout for standard Tally requests (default: 30).
 	TimeoutSeconds int `yaml:"timeout_seconds"`
+	// SyncTimeoutSeconds is the HTTP timeout for heavy sync queries like tally_sync_delta (default: 120, below 1ERP's 180s relay cap).
+	SyncTimeoutSeconds int `yaml:"sync_timeout_seconds"`
+	// SyncCacheTTLSeconds is the TTL in seconds for paginated sync_delta snapshot caching (default: 180).
+	SyncCacheTTLSeconds int `yaml:"sync_cache_ttl_seconds"`
 	// DefaultCompany optionally targets a specific company name if multiple companies are loaded.
 	DefaultCompany string `yaml:"default_company"`
 	// MaxQueueSize buffers incoming queries to prevent overloading Tally (default: 100).
@@ -115,14 +121,17 @@ func DefaultConfig() *Config {
 			PayloadFormat: "toon",
 		},
 		Tally: TallyConfig{
-			URL:             "http://localhost:9000",
-			TimeoutSeconds:  30,
-			DefaultCompany:  "",
-			MaxQueueSize:    100,
-			ThrottleMs:      15,
-			CacheTTLSeconds: 120,
-			ExePath:         "",
-			AutoStart:       false,
+			URL:                 "http://localhost:9000",
+			DialTimeoutSeconds:  5,
+			TimeoutSeconds:      30,
+			SyncTimeoutSeconds:  120,
+			SyncCacheTTLSeconds: 180,
+			DefaultCompany:      "",
+			MaxQueueSize:        100,
+			ThrottleMs:          15,
+			CacheTTLSeconds:     120,
+			ExePath:             "",
+			AutoStart:           false,
 		},
 		Auth: AuthConfig{
 			Enabled: false,
@@ -202,6 +211,26 @@ func Load(configPath string) (*Config, string, error) {
 func applyEnvOverrides(cfg *Config) {
 	if val := os.Getenv("TALLY_URL"); val != "" {
 		cfg.Tally.URL = strings.TrimRight(val, "/")
+	}
+	if val := os.Getenv("TALLY_DIAL_TIMEOUT_SECONDS"); val != "" {
+		if n, err := strconv.Atoi(strings.TrimSpace(val)); err == nil && n > 0 {
+			cfg.Tally.DialTimeoutSeconds = n
+		}
+	}
+	if val := os.Getenv("TALLY_TIMEOUT_SECONDS"); val != "" {
+		if n, err := strconv.Atoi(strings.TrimSpace(val)); err == nil && n > 0 {
+			cfg.Tally.TimeoutSeconds = n
+		}
+	}
+	if val := os.Getenv("TALLY_SYNC_TIMEOUT_SECONDS"); val != "" {
+		if n, err := strconv.Atoi(strings.TrimSpace(val)); err == nil && n > 0 {
+			cfg.Tally.SyncTimeoutSeconds = n
+		}
+	}
+	if val := os.Getenv("TALLY_SYNC_CACHE_TTL_SECONDS"); val != "" {
+		if n, err := strconv.Atoi(strings.TrimSpace(val)); err == nil && n > 0 {
+			cfg.Tally.SyncCacheTTLSeconds = n
+		}
 	}
 	if val := os.Getenv("TALLY_MCP_LISTEN"); val != "" {
 		cfg.Server.ListenAddress = val
@@ -315,8 +344,14 @@ tally:
   # HTTP address of Tally ERP 9 or TallyPrime
   # In Tally, ensure "Client/Server configuration" has Server enabled on port 9000
   url: "http://localhost:9000"
-  # Request timeout in seconds
+  # TCP dial timeout in seconds (fast fail when Tally is not running or port is closed)
+  dial_timeout_seconds: 5
+  # Request timeout in seconds for standard Tally queries
   timeout_seconds: 30
+  # Request timeout in seconds for heavy sync queries like tally_sync_delta (stay below 1ERP's 180s relay cap)
+  sync_timeout_seconds: 120
+  # Snapshot cache TTL in seconds for paginated tally_sync_delta calls (offset > 0)
+  sync_cache_ttl_seconds: 180
   # Specific company name (leave blank to use currently active company in Tally)
   default_company: ""
   # Maximum number of incoming queries to buffer when Tally is busy (prevents overload)
