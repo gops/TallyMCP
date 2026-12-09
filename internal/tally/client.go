@@ -8,10 +8,10 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -21,23 +21,107 @@ import (
 	"tally-mcp/internal/config"
 )
 
-var (
-	reInvalidXMLCharRef = regexp.MustCompile(`&#(?:0*[0-8]|0*1[1-2]|0*1[4-9]|0*2[0-9]|0*3[0-1]);`)
-	reInvalidHexCharRef = regexp.MustCompile(`(?i)&#x(?:0*[0-8]|0*[bB]|0*[cC]|0*[e-fE-F]|0*1[0-9a-fA-F]);`)
-)
+func isIllegalXMLControlByte(b byte) bool {
+	return b < 0x20 && b != 0x09 && b != 0x0A && b != 0x0D
+}
+
+// matchIllegalXMLCharRef checks whether data[i:] starts with an illegal XML 1.0
+// numeric character reference (&#0;..&#8;, &#11;, &#12;, &#14;..&#31; or hex
+// equivalents &#x0;..&#x1f; excluding 0x09, 0x0A, 0x0D). If matched, it returns
+// the index immediately following the terminating ';'; otherwise it returns 0.
+func matchIllegalXMLCharRef(data []byte, i int) int {
+	n := len(data)
+	if i+3 >= n || data[i] != '&' || data[i+1] != '#' {
+		return 0
+	}
+	if data[i+2] == 'x' || data[i+2] == 'X' {
+		j := i + 3
+		val := 0
+		for j < n {
+			c := data[j]
+			var d int
+			switch {
+			case c >= '0' && c <= '9':
+				d = int(c - '0')
+			case c >= 'a' && c <= 'f':
+				d = int(c-'a') + 10
+			case c >= 'A' && c <= 'F':
+				d = int(c-'A') + 10
+			default:
+				goto hexDone
+			}
+			if val < 32 {
+				val = val*16 + d
+			}
+			j++
+		}
+	hexDone:
+		if j > i+3 && j < n && data[j] == ';' && val < 0x20 && val != 0x09 && val != 0x0A && val != 0x0D {
+			return j + 1
+		}
+		return 0
+	}
+
+	j := i + 2
+	val := 0
+	for j < n {
+		c := data[j]
+		if c < '0' || c > '9' {
+			break
+		}
+		if val < 32 {
+			val = val*10 + int(c-'0')
+		}
+		j++
+	}
+	if j > i+2 && j < n && data[j] == ';' && val < 0x20 && val != 0x09 && val != 0x0A && val != 0x0D {
+		return j + 1
+	}
+	return 0
+}
 
 // SanitizeTallyResponseXML strips illegal XML 1.0 character entities and raw non-printable control bytes.
+// Clean responses take a zero-allocation fast path and return data directly without copying.
 func SanitizeTallyResponseXML(data []byte) []byte {
-	// 1. Remove illegal numeric entities (&#4;, &#x04;, etc.)
-	data = reInvalidXMLCharRef.ReplaceAll(data, nil)
-	data = reInvalidHexCharRef.ReplaceAll(data, nil)
-
-	// 2. Strip raw ASCII control bytes except \t (0x09), \n (0x0A), and \r (0x0D)
-	clean := make([]byte, 0, len(data))
-	for _, b := range data {
-		if b >= 0x20 || b == 0x09 || b == 0x0A || b == 0x0D {
-			clean = append(clean, b)
+	n := len(data)
+	firstDirty := -1
+	for i := 0; i < n; i++ {
+		b := data[i]
+		if b < 0x20 {
+			if isIllegalXMLControlByte(b) {
+				firstDirty = i
+				break
+			}
+			continue
 		}
+		if b == '&' && matchIllegalXMLCharRef(data, i) > 0 {
+			firstDirty = i
+			break
+		}
+	}
+	if firstDirty < 0 {
+		return data
+	}
+
+	clean := make([]byte, firstDirty, n)
+	copy(clean, data[:firstDirty])
+	for i := firstDirty; i < n; {
+		b := data[i]
+		if b < 0x20 {
+			if !isIllegalXMLControlByte(b) {
+				clean = append(clean, b)
+			}
+			i++
+			continue
+		}
+		if b == '&' {
+			if next := matchIllegalXMLCharRef(data, i); next > 0 {
+				i = next
+				continue
+			}
+		}
+		clean = append(clean, b)
+		i++
 	}
 	return clean
 }
@@ -46,6 +130,7 @@ func SanitizeTallyResponseXML(data []byte) []byte {
 type Client struct {
 	baseURL               string
 	httpClient            *http.Client
+	quickClient           *http.Client
 	defaultCompany        string
 	querySem              chan struct{} // Capacity 1: guarantees strictly 1 query executing at any time (no parallel queries to Tally)
 	queueSem              chan struct{} // Capacity MaxQueueSize: buffers incoming queries before dropping/rejecting
@@ -58,6 +143,10 @@ type Client struct {
 	auditLogFile          string        // Optional JSONL audit log path
 	strictAccountingRules bool          // Enforce voucher-type/ledger-nature rules as errors
 	launchMu              sync.Mutex    // Protects process start concurrency
+	runningMu             sync.Mutex    // Protects cached IsRunning state for /health
+	runningCached         bool
+	runningCheckedAt      time.Time
+	runningCacheTTL       time.Duration
 	auditMu               sync.Mutex    // Protects auditLogs slice & auditLogFile
 	auditLogs             []AuditEntry  // Recent structured audit records
 	idempotencyMu         sync.Mutex
@@ -103,10 +192,28 @@ func NewClient(cfg config.TallyConfig) *Client {
 		cache = NewMemoryCache(cacheTTL)
 	}
 
+	transport := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   4,
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+
 	return &Client{
 		baseURL: url,
 		httpClient: &http.Client{
-			Timeout: timeout,
+			Timeout:   timeout,
+			Transport: transport,
+		},
+		quickClient: &http.Client{
+			Timeout:   3 * time.Second,
+			Transport: transport,
 		},
 		defaultCompany:        cfg.DefaultCompany,
 		querySem:              make(chan struct{}, 1),
@@ -118,6 +225,7 @@ func NewClient(cfg config.TallyConfig) *Client {
 		lockedBeforeDate:      strings.TrimSpace(cfg.LockedBeforeDate),
 		auditLogFile:          strings.TrimSpace(cfg.AuditLogFile),
 		strictAccountingRules: cfg.StrictAccountingRules,
+		runningCacheTTL:       5 * time.Second,
 		idempotencyResults:    make(map[string]idempotencyEntry),
 		recentPosts:           make(map[string]time.Time),
 	}
@@ -126,6 +234,12 @@ func NewClient(cfg config.TallyConfig) *Client {
 // SetTransport allows injecting a custom RoundTripper (useful for testing and proxies).
 func (c *Client) SetTransport(rt http.RoundTripper) {
 	c.httpClient.Transport = rt
+	if c.quickClient != nil {
+		c.quickClient.Transport = rt
+	}
+	c.runningMu.Lock()
+	c.runningCheckedAt = time.Time{}
+	c.runningMu.Unlock()
 }
 
 // Cache returns the internal MemoryCache instance.
@@ -214,7 +328,7 @@ func (c *Client) ExecuteRawXML(ctx context.Context, xmlContent string) ([]byte, 
 }
 
 func (c *Client) doHTTP(ctx context.Context, xmlContent string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL, bytes.NewBufferString(xmlContent))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL, strings.NewReader(xmlContent))
 	if err != nil {
 		return nil, fmt.Errorf("creating http request: %w", err)
 	}

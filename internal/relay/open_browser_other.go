@@ -14,6 +14,11 @@ func DetectLastActiveBrowser() *BrowserInfo {
 	return nil
 }
 
+// DetectBrowsers returns nil, nil on non-Windows platforms.
+func DetectBrowsers() (*BrowserInfo, []BrowserInfo) {
+	return nil, nil
+}
+
 // DetectInstalledBrowsers returns nil on non-Windows platforms.
 func DetectInstalledBrowsers() []BrowserInfo {
 	return nil

@@ -45,6 +45,10 @@ type UpdateInfo struct {
 
 const defaultGitHubAPIBaseURL = "https://api.github.com"
 
+var (
+	githubAPIClient = &http.Client{Timeout: 15 * time.Second}
+)
+
 // FetchLatestRelease queries GitHub Releases API for the latest version.
 func FetchLatestRelease(ctx context.Context, repo string) (*GitHubRelease, error) {
 	rel, _, _, err := fetchLatestReleaseWithETag(ctx, defaultGitHubAPIBaseURL, repo, "")
@@ -79,8 +83,7 @@ func fetchLatestReleaseWithETag(ctx context.Context, apiBaseURL, repo, etag stri
 		req.Header.Set("If-None-Match", etag)
 	}
 
-	client := &http.Client{Timeout: 15 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := githubAPIClient.Do(req)
 	if err != nil {
 		return nil, "", false, fmt.Errorf("fetching latest release from GitHub: %w", err)
 	}
@@ -138,7 +141,19 @@ func SelectMatchingAssetForPlatform(assets []GitHubAsset, goos, goarch string) (
 		return nil, fmt.Errorf("no compatible asset found in release for OS=%s Arch=%s (checked %d assets)", goos, goarch, len(assets))
 	}
 
-	// Primary search: Windows asset matching cpu architecture (amd64 or arm64)
+	// Primary search: prefer compressed Windows .zip asset matching CPU architecture (~60% smaller download).
+	for _, asset := range assets {
+		name := strings.ToLower(asset.Name)
+		if strings.EqualFold(name, "checksums.txt") {
+			continue
+		}
+		if strings.Contains(name, "windows") && strings.Contains(name, goarch) && strings.HasSuffix(name, ".zip") {
+			a := asset
+			return &a, nil
+		}
+	}
+
+	// Primary fallback: any Windows asset matching CPU architecture (e.g. raw .exe)
 	for _, asset := range assets {
 		name := strings.ToLower(asset.Name)
 		if strings.EqualFold(name, "checksums.txt") {

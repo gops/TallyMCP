@@ -21,6 +21,8 @@ import (
 var (
 	lastUpdatedExeMu   sync.Mutex
 	lastUpdatedExePath string
+	downloadHTTPClient = &http.Client{Timeout: 5 * time.Minute}
+	checksumHTTPClient = &http.Client{Timeout: 30 * time.Second}
 )
 
 func setLastUpdatedExePath(p string) {
@@ -110,8 +112,7 @@ func ApplyUpdate(ctx context.Context, info *UpdateInfo, progressFn func(download
 	}
 	req.Header.Set("User-Agent", "Tally-MCP-Updater")
 
-	client := &http.Client{Timeout: 5 * time.Minute}
-	resp, err := client.Do(req)
+	resp, err := downloadHTTPClient.Do(req)
 	if err != nil {
 		tempFile.Close()
 		return fmt.Errorf("downloading update binary: %w", err)
@@ -213,8 +214,7 @@ func VerifyFileChecksum(ctx context.Context, filePath, assetName, checksumsURL s
 	}
 	req.Header.Set("User-Agent", "Tally-MCP-Updater")
 
-	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := checksumHTTPClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("downloading checksums: %w", err)
 	}

@@ -124,8 +124,49 @@ func DetectLastActiveBrowser() *BrowserInfo {
 	return &res
 }
 
+const installedBrowsersCacheTTL = 60 * time.Second
+
+var (
+	installedBrowsersMu    sync.RWMutex
+	installedBrowsersCache []BrowserInfo
+	installedBrowsersAt    time.Time
+)
+
+// detectInstalledBrowsersCached caches the registry/filesystem browser scan for 60s
+// so repeated tray right-clicks do not re-stat dozens of paths on the UI thread.
+func detectInstalledBrowsersCached() []BrowserInfo {
+	installedBrowsersMu.RLock()
+	if !installedBrowsersAt.IsZero() && time.Since(installedBrowsersAt) < installedBrowsersCacheTTL {
+		cached := append([]BrowserInfo(nil), installedBrowsersCache...)
+		installedBrowsersMu.RUnlock()
+		return cached
+	}
+	installedBrowsersMu.RUnlock()
+
+	found := scanInstalledBrowsers()
+
+	installedBrowsersMu.Lock()
+	installedBrowsersCache = append([]BrowserInfo(nil), found...)
+	installedBrowsersAt = time.Now()
+	installedBrowsersMu.Unlock()
+	return found
+}
+
+// DetectBrowsers returns both the most recently active browser (live via EnumWindows)
+// and the merged list of installed browsers (using the 60s cached registry/disk scan)
+// with only a single EnumWindows walk.
+func DetectBrowsers() (*BrowserInfo, []BrowserInfo) {
+	last := DetectLastActiveBrowser()
+	return last, MergeBrowsers(last, detectInstalledBrowsersCached())
+}
+
 // DetectInstalledBrowsers returns installed Windows browsers (plus any currently running browser).
 func DetectInstalledBrowsers() []BrowserInfo {
+	_, merged := DetectBrowsers()
+	return merged
+}
+
+func scanInstalledBrowsers() []BrowserInfo {
 	programFiles := os.Getenv("ProgramFiles")
 	programFilesX86 := os.Getenv("ProgramFiles(x86)")
 	localAppData := os.Getenv("LOCALAPPDATA")
@@ -194,7 +235,7 @@ func DetectInstalledBrowsers() []BrowserInfo {
 		}
 	}
 
-	return MergeBrowsers(DetectLastActiveBrowser(), found)
+	return found
 }
 
 func lookupAppPathRegistry(exeName string) string {

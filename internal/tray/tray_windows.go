@@ -496,9 +496,9 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 
 			procAppendMenuW.Call(hMenu, MF_SEPARATOR, 0, 0)
 
-			// Allow through Windows Firewall
+			// Allow through Windows Firewall (use cached state so right-click never blocks on netsh.exe)
 			fwFlags := uint32(MF_STRING)
-			if IsFirewallRuleConfigured() {
+			if IsFirewallRuleConfiguredCached() {
 				fwFlags |= MF_CHECKED
 			}
 			fwText, _ := syscall.UTF16PtrFromString("🛡️ Allow through Windows Firewall")
@@ -930,6 +930,9 @@ func Run(ctx context.Context, cfg Config) error {
 	trayMu.Lock()
 	currentAppCfg = cfg
 	trayMu.Unlock()
+
+	// Warm Windows Firewall status asynchronously so the first right-click is instant
+	RefreshFirewallStatusAsync()
 
 	hInstance, _, _ := procGetModuleHandleW.Call(0)
 	className, _ := syscall.UTF16PtrFromString("TallyMCPServerTrayClass")

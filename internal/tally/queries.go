@@ -810,11 +810,11 @@ func BuildDeleteLedgerXML(company, name string) (string, error) {
 }
 
 func buildLedgerMutationXML(action string, opts LedgerWriteOptions) (string, error) {
-	targetName := strings.TrimSpace(ctrlCharRegex.ReplaceAllString(opts.Name, ""))
+	targetName := strings.TrimSpace(stripIllegalControlChars(opts.Name))
 	if targetName == "" {
 		return "", fmt.Errorf("ledger name cannot be empty")
 	}
-	newName := strings.TrimSpace(ctrlCharRegex.ReplaceAllString(opts.NewName, ""))
+	newName := strings.TrimSpace(stripIllegalControlChars(opts.NewName))
 	if newName == "" {
 		newName = targetName
 	}

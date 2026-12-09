@@ -1,7 +1,6 @@
 package tally
 
 import (
-	"bytes"
 	"context"
 	"encoding/xml"
 	"fmt"
@@ -136,13 +135,16 @@ func (c *Client) FindExecutable(customPath string) (string, error) {
 // directPing performs a direct HTTP check against Tally without acquiring client query semaphores.
 // This is used for polling readiness during startup.
 func (c *Client) directPing(ctx context.Context) (*ServerStatus, error) {
-	quickClient := &http.Client{
-		Timeout:   3 * time.Second,
-		Transport: c.httpClient.Transport,
+	quickClient := c.quickClient
+	if quickClient == nil {
+		quickClient = &http.Client{
+			Timeout:   3 * time.Second,
+			Transport: c.httpClient.Transport,
+		}
 	}
 
 	xmlQuery := BuildListCompaniesXML()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL, bytes.NewBufferString(xmlQuery))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL, strings.NewReader(xmlQuery))
 	if err != nil {
 		return nil, err
 	}
@@ -154,7 +156,7 @@ func (c *Client) directPing(ctx context.Context) (*ServerStatus, error) {
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
 	if err != nil {
 		return nil, err
 	}
@@ -189,9 +191,30 @@ func (c *Client) directPing(ctx context.Context) (*ServerStatus, error) {
 }
 
 // IsRunning returns true if Tally is currently accepting HTTP queries.
+// Results are cached briefly (5s by default) so frequent /health polls do not
+// hammer Tally's single-threaded HTTP listener.
 func (c *Client) IsRunning(ctx context.Context) bool {
+	ttl := c.runningCacheTTL
+	if ttl > 0 {
+		c.runningMu.Lock()
+		if !c.runningCheckedAt.IsZero() && time.Since(c.runningCheckedAt) < ttl {
+			cached := c.runningCached
+			c.runningMu.Unlock()
+			return cached
+		}
+		c.runningMu.Unlock()
+	}
+
 	status, err := c.directPing(ctx)
-	return err == nil && status != nil && status.Connected
+	running := err == nil && status != nil && status.Connected
+
+	if ttl > 0 {
+		c.runningMu.Lock()
+		c.runningCached = running
+		c.runningCheckedAt = time.Now()
+		c.runningMu.Unlock()
+	}
+	return running
 }
 
 // WaitForReady polls Tally's HTTP endpoint until it responds or the timeout expires.

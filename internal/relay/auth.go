@@ -23,6 +23,11 @@ import (
 
 const DefaultServerURL = "https://1erp.work"
 
+var (
+	relayAuthHTTPClient   = &http.Client{Timeout: 15 * time.Second}
+	relayRevokeHTTPClient = &http.Client{Timeout: 5 * time.Second}
+)
+
 // ErrNotLoggedIn is returned when no valid 1erp.work credentials exist locally.
 var ErrNotLoggedIn = errors.New("not logged in to 1erp.work")
 
@@ -371,8 +376,7 @@ func LoginWithToken(ctx context.Context, serverURL, token, credsPath string) (*C
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("User-Agent", "TallyMCP-Relay")
 
-	client := &http.Client{Timeout: 15 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := relayAuthHTTPClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("verifying token with 1erp.work: %w", err)
 	}
@@ -453,8 +457,7 @@ func RefreshIfNeeded(ctx context.Context, creds *Credentials, credsPath string) 
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "TallyMCP-Relay")
 
-	client := &http.Client{Timeout: 15 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := relayAuthHTTPClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("refreshing 1erp.work token: %w", err)
 	}
@@ -501,8 +504,7 @@ func Logout(ctx context.Context, credsPath string) error {
 			if reqErr == nil {
 				req.Header.Set("Authorization", "Bearer "+creds.AccessToken)
 				req.Header.Set("User-Agent", "TallyMCP-Relay")
-				client := &http.Client{Timeout: 5 * time.Second}
-				if resp, doErr := client.Do(req); doErr == nil {
+				if resp, doErr := relayRevokeHTTPClient.Do(req); doErr == nil {
 					_ = resp.Body.Close()
 				}
 			}
@@ -540,8 +542,7 @@ func exchangeAuthCode(ctx context.Context, serverURL, code, verifier, redirectUR
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "TallyMCP-Relay")
 
-	client := &http.Client{Timeout: 15 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := relayAuthHTTPClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("exchanging authorization code: %w", err)
 	}

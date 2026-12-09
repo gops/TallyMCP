@@ -6,23 +6,82 @@ import (
 	"fmt"
 	"os/exec"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
 )
 
-const firewallRuleName = "TallyMCP"
+const (
+	firewallRuleName        = "TallyMCP"
+	firewallStatusCacheTTL  = 60 * time.Second
+)
 
-// IsFirewallRuleConfigured checks if an inbound allow rule exists for TallyMCP in Windows Firewall.
+var (
+	fwStatusMu        sync.RWMutex
+	fwStatusKnown     bool
+	fwStatusAllowed   bool
+	fwStatusCheckedAt time.Time
+	fwRefreshing      atomic.Bool
+)
+
+func setFirewallStatusCache(allowed bool) {
+	fwStatusMu.Lock()
+	fwStatusKnown = true
+	fwStatusAllowed = allowed
+	fwStatusCheckedAt = time.Now()
+	fwStatusMu.Unlock()
+}
+
+// RefreshFirewallStatusAsync refreshes the cached Windows Firewall status in a background
+// goroutine without blocking the caller or the UI thread. Concurrent calls are deduplicated.
+func RefreshFirewallStatusAsync() {
+	if !fwRefreshing.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer fwRefreshing.Store(false)
+		_ = IsFirewallRuleConfigured()
+	}()
+}
+
+// FirewallRuleStatusCached returns (known, allowed) immediately without spawning netsh.exe.
+// If the cache is uninitialized or older than firewallStatusCacheTTL, it triggers a
+// background refresh so subsequent reads are up to date.
+func FirewallRuleStatusCached() (known bool, allowed bool) {
+	fwStatusMu.RLock()
+	known = fwStatusKnown
+	allowed = fwStatusAllowed
+	stale := !fwStatusKnown || time.Since(fwStatusCheckedAt) >= firewallStatusCacheTTL
+	fwStatusMu.RUnlock()
+	if stale {
+		RefreshFirewallStatusAsync()
+	}
+	return known, allowed
+}
+
+// IsFirewallRuleConfiguredCached returns the cached Windows Firewall rule state without
+// blocking on netsh.exe, refreshing asynchronously when stale.
+func IsFirewallRuleConfiguredCached() bool {
+	_, allowed := FirewallRuleStatusCached()
+	return allowed
+}
+
+// IsFirewallRuleConfigured checks if an inbound allow rule exists for TallyMCP in Windows Firewall
+// and updates the in-memory status cache.
 func IsFirewallRuleConfigured() bool {
 	cmd := exec.Command("netsh", "advfirewall", "firewall", "show", "rule", fmt.Sprintf("name=%s", firewallRuleName))
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	out, err := cmd.Output()
 	if err != nil {
+		setFirewallStatusCache(false)
 		return false
 	}
 	s := string(out)
-	return strings.Contains(s, firewallRuleName) && (strings.Contains(s, "Allow") || strings.Contains(s, "allow"))
+	allowed := strings.Contains(s, firewallRuleName) && (strings.Contains(s, "Allow") || strings.Contains(s, "allow"))
+	setFirewallStatusCache(allowed)
+	return allowed
 }
 
 // ConfigureFirewallRule configures the inbound firewall allow rule for Tally MCP.
@@ -93,6 +152,7 @@ func RemoveFirewallRule(hwnd uintptr) error {
 	directCmd := exec.Command("netsh", "advfirewall", "firewall", "delete", "rule", fmt.Sprintf("name=%s", firewallRuleName))
 	directCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	if err := directCmd.Run(); err == nil {
+		setFirewallStatusCache(false)
 		return nil
 	}
 
@@ -120,5 +180,6 @@ func RemoveFirewallRule(hwnd uintptr) error {
 	}
 
 	time.Sleep(500 * time.Millisecond)
+	_ = IsFirewallRuleConfigured()
 	return nil
 }

@@ -12,13 +12,16 @@ type cacheItem struct {
 	expiresAt time.Time
 }
 
-// MemoryCache provides a thread-safe in-memory cache with TTL expiration.
+const defaultMaxCacheEntries = 256
+
+// MemoryCache provides a thread-safe in-memory cache with TTL expiration and bounded size.
 // It allows instant (< 1ms) responses for static/infrequent master data (companies, ledgers, stock items),
 // bypassing the single-threaded Tally query queue on cache hits.
 type MemoryCache struct {
 	mu         sync.RWMutex
 	items      map[string]cacheItem
 	defaultTTL time.Duration
+	maxEntries int
 }
 
 // NewMemoryCache initializes an in-memory TTL cache.
@@ -29,7 +32,18 @@ func NewMemoryCache(defaultTTL time.Duration) *MemoryCache {
 	return &MemoryCache{
 		items:      make(map[string]cacheItem),
 		defaultTTL: defaultTTL,
+		maxEntries: defaultMaxCacheEntries,
 	}
+}
+
+// SetMaxEntries sets the maximum number of entries retained in the cache (<= 0 disables the cap).
+func (c *MemoryCache) SetMaxEntries(maxEntries int) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.maxEntries = maxEntries
+	c.mu.Unlock()
 }
 
 // Get retrieves an unexpired value from the cache.
@@ -55,7 +69,8 @@ func (c *MemoryCache) Set(key string, val any) {
 	c.SetWithTTL(key, val, c.defaultTTL)
 }
 
-// SetWithTTL stores a value with an explicit TTL duration and lazily prunes expired entries.
+// SetWithTTL stores a value with an explicit TTL duration, lazily prunes expired entries,
+// and enforces the configured maxEntries cap by evicting the earliest-expiring entry when full.
 func (c *MemoryCache) SetWithTTL(key string, val any, ttl time.Duration) {
 	if c == nil {
 		return
@@ -68,10 +83,26 @@ func (c *MemoryCache) SetWithTTL(key string, val any, ttl time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if len(c.items) > 64 {
+	if len(c.items) >= 32 || (c.maxEntries > 0 && len(c.items) >= c.maxEntries) {
 		for k, item := range c.items {
 			if now.After(item.expiresAt) {
 				delete(c.items, k)
+			}
+		}
+	}
+
+	if c.maxEntries > 0 && len(c.items) >= c.maxEntries {
+		if _, exists := c.items[key]; !exists {
+			var oldestKey string
+			var oldestExp time.Time
+			for k, item := range c.items {
+				if oldestKey == "" || item.expiresAt.Before(oldestExp) {
+					oldestKey = k
+					oldestExp = item.expiresAt
+				}
+			}
+			if oldestKey != "" {
+				delete(c.items, oldestKey)
 			}
 		}
 	}
@@ -80,6 +111,58 @@ func (c *MemoryCache) SetWithTTL(key string, val any, ttl time.Duration) {
 		value:     val,
 		expiresAt: now.Add(ttl),
 	}
+}
+
+// PruneExpired removes all expired entries from the cache and returns how many were removed.
+// If the cache becomes empty after pruning, the underlying map is reallocated so bucket memory is freed.
+func (c *MemoryCache) PruneExpired() int {
+	if c == nil {
+		return 0
+	}
+	now := time.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	removed := 0
+	for k, item := range c.items {
+		if now.After(item.expiresAt) {
+			delete(c.items, k)
+			removed++
+		}
+	}
+	if removed > 0 && len(c.items) == 0 {
+		c.items = make(map[string]cacheItem)
+	}
+	return removed
+}
+
+// StartCleanup launches a lightweight background goroutine that periodically prunes
+// expired cache entries until ctx is canceled, releasing memory during idle periods.
+func (c *MemoryCache) StartCleanup(ctx context.Context, interval time.Duration) {
+	if c == nil || ctx == nil {
+		return
+	}
+	if interval <= 0 {
+		interval = c.defaultTTL
+		if interval < 30*time.Second {
+			interval = 30 * time.Second
+		}
+		if interval > 2*time.Minute {
+			interval = 2 * time.Minute
+		}
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				c.PruneExpired()
+			}
+		}
+	}()
 }
 
 // Invalidate removes entries starting with prefix, or all entries if prefix is empty.

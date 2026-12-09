@@ -125,24 +125,112 @@ var (
 	reExceptionsTag = regexp.MustCompile(`(?is)<EXCEPTIONS[^>]*>(.*?)</EXCEPTIONS>`)
 )
 
+// containsFoldASCII reports whether haystack contains needleUpper (which must be ASCII uppercase)
+// using case-insensitive ASCII matching with zero heap allocations.
+func containsFoldASCII(haystack []byte, needleUpper string) bool {
+	nLen := len(needleUpper)
+	if nLen == 0 {
+		return true
+	}
+	if len(haystack) < nLen {
+		return false
+	}
+	first := needleUpper[0]
+	limit := len(haystack) - nLen
+	for i := 0; i <= limit; i++ {
+		c := haystack[i]
+		if c >= 'a' && c <= 'z' {
+			c -= 'a' - 'A'
+		}
+		if c != first {
+			continue
+		}
+		matched := true
+		for j := 1; j < nLen; j++ {
+			b := haystack[i+j]
+			if b >= 'a' && b <= 'z' {
+				b -= 'a' - 'A'
+			}
+			if b != needleUpper[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
+// containsFoldASCIIString reports whether haystack contains needleUpper (which must be ASCII uppercase)
+// using case-insensitive ASCII matching with zero heap allocations.
+func containsFoldASCIIString(haystack, needleUpper string) bool {
+	nLen := len(needleUpper)
+	if nLen == 0 {
+		return true
+	}
+	if len(haystack) < nLen {
+		return false
+	}
+	first := needleUpper[0]
+	limit := len(haystack) - nLen
+	for i := 0; i <= limit; i++ {
+		c := haystack[i]
+		if c >= 'a' && c <= 'z' {
+			c -= 'a' - 'A'
+		}
+		if c != first {
+			continue
+		}
+		matched := true
+		for j := 1; j < nLen; j++ {
+			b := haystack[i+j]
+			if b >= 'a' && b <= 'z' {
+				b -= 'a' - 'A'
+			}
+			if b != needleUpper[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
+var statusZeroMarker = []byte("<STATUS>0</STATUS>")
+
 // CheckTallyError inspects raw XML response for Tally error indicators and returns actionable hints.
+// Clean responses short-circuit with zero allocations before running regex extractors.
 func CheckTallyError(raw []byte) error {
-	str := string(raw)
+	hasLineError := containsFoldASCII(raw, "LINEERROR")
+	hasExceptions := containsFoldASCII(raw, "EXCEPTIONS")
+	hasStatusZero := bytes.Contains(raw, statusZeroMarker)
+	if !hasLineError && !hasExceptions && !hasStatusZero {
+		return nil
+	}
 
 	var msgs []string
-	for _, m := range reLineErrorTag.FindAllStringSubmatch(str, -1) {
-		if len(m) > 1 {
-			txt := strings.TrimSpace(m[1])
-			if txt != "" {
-				msgs = append(msgs, txt)
+	if hasLineError {
+		for _, m := range reLineErrorTag.FindAllSubmatch(raw, -1) {
+			if len(m) > 1 {
+				txt := strings.TrimSpace(string(m[1]))
+				if txt != "" {
+					msgs = append(msgs, txt)
+				}
 			}
 		}
 	}
-	for _, m := range reExceptionsTag.FindAllStringSubmatch(str, -1) {
-		if len(m) > 1 {
-			txt := strings.TrimSpace(m[1])
-			if txt != "" && txt != "0" {
-				msgs = append(msgs, txt)
+	if hasExceptions {
+		for _, m := range reExceptionsTag.FindAllSubmatch(raw, -1) {
+			if len(m) > 1 {
+				txt := strings.TrimSpace(string(m[1]))
+				if txt != "" && txt != "0" {
+					msgs = append(msgs, txt)
+				}
 			}
 		}
 	}
@@ -156,7 +244,7 @@ func CheckTallyError(raw []byte) error {
 		return fmt.Errorf("tally error: %s", joined)
 	}
 
-	if strings.Contains(str, "<STATUS>0</STATUS>") {
+	if hasStatusZero {
 		return fmt.Errorf("tally returned failure status (0); check company selection, date range, or XML request structure")
 	}
 	return nil
@@ -199,28 +287,106 @@ func CompactJSON(v any) (string, error) {
 }
 
 var (
-	ctrlCharRegex    = regexp.MustCompile(`[\x00-\x08\x0b\x0c\x0e-\x1f]`)
 	formulaTagRegex  = regexp.MustCompile(`(?is)<SYSTEM\s+TYPE=["']Formulae["'][^>]*>(.*?)</SYSTEM>`)
 	formulaNameRegex = regexp.MustCompile(`(?is)<SYSTEM\s+TYPE=["']Formulae["'][^>]*NAME=["']([^"']+)["'][^>]*>`)
 	filterTagRegex   = regexp.MustCompile(`(?is)<FILTER>([^<]+)</FILTER>`)
 )
 
+// stripIllegalControlChars removes ASCII control characters illegal in XML 1.0
+// (0x00-0x08, 0x0B, 0x0C, 0x0E-0x1F) in a single pass with zero allocations when clean.
+func stripIllegalControlChars(s string) string {
+	firstDirty := -1
+	for i := 0; i < len(s); i++ {
+		if isIllegalXMLControlByte(s[i]) {
+			firstDirty = i
+			break
+		}
+	}
+	if firstDirty < 0 {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	b.WriteString(s[:firstDirty])
+	for i := firstDirty; i < len(s); i++ {
+		if !isIllegalXMLControlByte(s[i]) {
+			b.WriteByte(s[i])
+		}
+	}
+	return b.String()
+}
+
 // XMLEscapeText escapes XML characters for text content inside tags (& -> &amp;, < -> &lt;, > -> &gt;).
 // Does not escape quotes as quotes are valid inside XML text content and needed for TDL string literals.
 func XMLEscapeText(s string) string {
-	s = ctrlCharRegex.ReplaceAllString(s, "")
-	s = strings.ReplaceAll(s, "&", "&amp;")
-	s = strings.ReplaceAll(s, "<", "&lt;")
-	s = strings.ReplaceAll(s, ">", "&gt;")
-	return s
+	firstSpecial := -1
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '&' || c == '<' || c == '>' || isIllegalXMLControlByte(c) {
+			firstSpecial = i
+			break
+		}
+	}
+	if firstSpecial < 0 {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s) + 8)
+	b.WriteString(s[:firstSpecial])
+	for i := firstSpecial; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c == '&':
+			b.WriteString("&amp;")
+		case c == '<':
+			b.WriteString("&lt;")
+		case c == '>':
+			b.WriteString("&gt;")
+		case isIllegalXMLControlByte(c):
+			// drop illegal XML 1.0 control byte
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
 }
 
 // XMLEscapeAttr escapes XML characters for attribute values (& -> &amp;, < -> &lt;, > -> &gt;, " -> &quot;, ' -> &apos;).
 func XMLEscapeAttr(s string) string {
-	s = XMLEscapeText(s)
-	s = strings.ReplaceAll(s, "\"", "&quot;")
-	s = strings.ReplaceAll(s, "'", "&apos;")
-	return s
+	firstSpecial := -1
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '&' || c == '<' || c == '>' || c == '"' || c == '\'' || isIllegalXMLControlByte(c) {
+			firstSpecial = i
+			break
+		}
+	}
+	if firstSpecial < 0 {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s) + 12)
+	b.WriteString(s[:firstSpecial])
+	for i := firstSpecial; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c == '&':
+			b.WriteString("&amp;")
+		case c == '<':
+			b.WriteString("&lt;")
+		case c == '>':
+			b.WriteString("&gt;")
+		case c == '"':
+			b.WriteString("&quot;")
+		case c == '\'':
+			b.WriteString("&apos;")
+		case isIllegalXMLControlByte(c):
+			// drop illegal XML 1.0 control byte
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
 }
 
 // XMLEscapeValue escapes all 5 XML special characters (&, <, >, ", ') for safe inclusion in XML data tags and attributes.
@@ -245,12 +411,28 @@ func ValidateGSTIN(gstin string) (string, error) {
 // SanitizeTDLString cleans a string for safe inclusion in TDL formula string literals.
 // Strips quotes, semicolons (TDL comments), control chars, and newlines.
 func SanitizeTDLString(s string) string {
-	s = ctrlCharRegex.ReplaceAllString(s, "")
-	s = strings.ReplaceAll(s, "\"", "")
-	s = strings.ReplaceAll(s, ";", "")
-	s = strings.ReplaceAll(s, "\r", "")
-	s = strings.ReplaceAll(s, "\n", "")
-	return strings.TrimSpace(s)
+	firstDirty := -1
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '"' || c == ';' || c == '\r' || c == '\n' || isIllegalXMLControlByte(c) {
+			firstDirty = i
+			break
+		}
+	}
+	if firstDirty < 0 {
+		return strings.TrimSpace(s)
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	b.WriteString(s[:firstDirty])
+	for i := firstDirty; i < len(s); i++ {
+		c := s[i]
+		if c == '"' || c == ';' || c == '\r' || c == '\n' || isIllegalXMLControlByte(c) {
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return strings.TrimSpace(b.String())
 }
 
 // isStandardTDLFilter checks if a filter name is a known built-in Tally system filter.
@@ -275,7 +457,7 @@ func ValidateAndSanitizeTallyXML(xmlContent string) (string, error) {
 	}
 
 	// Strip illegal control characters that cause Tally XML parser failures
-	cleaned := ctrlCharRegex.ReplaceAllString(trimmed, "")
+	cleaned := stripIllegalControlChars(trimmed)
 
 	// 1. Basic Envelope structure check
 	if !strings.Contains(cleaned, "<ENVELOPE>") && !strings.Contains(cleaned, "<ENVELOPE ") {
@@ -299,53 +481,60 @@ func ValidateAndSanitizeTallyXML(xmlContent string) (string, error) {
 	}
 
 	// 3. Static Analysis on TDL Formulas (<SYSTEM TYPE="Formulae">)
-	formulaMatches := formulaTagRegex.FindAllStringSubmatch(cleaned, -1)
-	for _, match := range formulaMatches {
-		if len(match) > 1 {
-			formulaBody := strings.TrimSpace(match[1])
-			if formulaBody == "" {
-				return "", fmt.Errorf("empty TDL formula in <SYSTEM TYPE=\"Formulae\">; empty formulas cause Tally to crash with 'Can not understand, bad formula'")
-			}
+	hasSystem := containsFoldASCIIString(cleaned, "<SYSTEM")
+	if hasSystem {
+		formulaMatches := formulaTagRegex.FindAllStringSubmatch(cleaned, -1)
+		for _, match := range formulaMatches {
+			if len(match) > 1 {
+				formulaBody := strings.TrimSpace(match[1])
+				if formulaBody == "" {
+					return "", fmt.Errorf("empty TDL formula in <SYSTEM TYPE=\"Formulae\">; empty formulas cause Tally to crash with 'Can not understand, bad formula'")
+				}
 
-			// Check unbalanced double quotes in formula
-			if strings.Count(formulaBody, "\"")%2 != 0 {
-				return "", fmt.Errorf("unbalanced quotes in TDL formula %q; causes Tally to crash with 'Can not understand, bad formula'", formulaBody)
-			}
+				// Check unbalanced double quotes in formula
+				if strings.Count(formulaBody, "\"")%2 != 0 {
+					return "", fmt.Errorf("unbalanced quotes in TDL formula %q; causes Tally to crash with 'Can not understand, bad formula'", formulaBody)
+				}
 
-			// Check unbalanced parentheses in formula
-			if strings.Count(formulaBody, "(") != strings.Count(formulaBody, ")") {
-				return "", fmt.Errorf("unbalanced parentheses in TDL formula %q; causes Tally to crash with 'Can not understand, bad formula'", formulaBody)
-			}
+				// Check unbalanced parentheses in formula
+				if strings.Count(formulaBody, "(") != strings.Count(formulaBody, ")") {
+					return "", fmt.Errorf("unbalanced parentheses in TDL formula %q; causes Tally to crash with 'Can not understand, bad formula'", formulaBody)
+				}
 
-			// Check invalid '==' operator (TDL uses single '=')
-			if strings.Contains(formulaBody, "==") {
-				return "", fmt.Errorf("invalid operator '==' in TDL formula %q; TDL uses single '='", formulaBody)
-			}
+				// Check invalid '==' operator (TDL uses single '=')
+				if strings.Contains(formulaBody, "==") {
+					return "", fmt.Errorf("invalid operator '==' in TDL formula %q; TDL uses single '='", formulaBody)
+				}
 
-			// Check for known crash patterns like $$Abs on compound Amount
-			if strings.Contains(formulaBody, "$$Abs:$Amount") {
-				return "", fmt.Errorf("unsupported operator $$Abs on compound Amount field in TDL formula; causes Tally C++ core type panic")
+				// Check for known crash patterns like $$Abs on compound Amount
+				if strings.Contains(formulaBody, "$$Abs:$Amount") {
+					return "", fmt.Errorf("unsupported operator $$Abs on compound Amount field in TDL formula; causes Tally C++ core type panic")
+				}
 			}
 		}
 	}
 
 	// 4. Verify that any collection <FILTER> has a matching formula definition
-	filterMatches := filterTagRegex.FindAllStringSubmatch(cleaned, -1)
-	if len(filterMatches) > 0 {
-		definedFormulas := make(map[string]bool)
-		for _, nameMatch := range formulaNameRegex.FindAllStringSubmatch(cleaned, -1) {
-			if len(nameMatch) > 1 {
-				definedFormulas[strings.ToLower(strings.TrimSpace(nameMatch[1]))] = true
+	if containsFoldASCIIString(cleaned, "<FILTER>") {
+		filterMatches := filterTagRegex.FindAllStringSubmatch(cleaned, -1)
+		if len(filterMatches) > 0 {
+			definedFormulas := make(map[string]bool)
+			if hasSystem {
+				for _, nameMatch := range formulaNameRegex.FindAllStringSubmatch(cleaned, -1) {
+					if len(nameMatch) > 1 {
+						definedFormulas[strings.ToLower(strings.TrimSpace(nameMatch[1]))] = true
+					}
+				}
 			}
-		}
 
-		for _, fMatch := range filterMatches {
-			if len(fMatch) > 1 {
-				fName := strings.TrimSpace(fMatch[1])
-				fNameLower := strings.ToLower(fName)
-				// Every <FILTER> must reference either a defined <SYSTEM TYPE="Formulae"> or a known TDL system filter
-				if !definedFormulas[fNameLower] && !isStandardTDLFilter(fNameLower) {
-					return "", fmt.Errorf("collection specifies <FILTER>%s</FILTER> but no matching <SYSTEM TYPE=\"Formulae\" NAME=\"%s\"> exists in XML; causes Tally to crash with 'Can not understand, bad formula'", fName, fName)
+			for _, fMatch := range filterMatches {
+				if len(fMatch) > 1 {
+					fName := strings.TrimSpace(fMatch[1])
+					fNameLower := strings.ToLower(fName)
+					// Every <FILTER> must reference either a defined <SYSTEM TYPE="Formulae"> or a known TDL system filter
+					if !definedFormulas[fNameLower] && !isStandardTDLFilter(fNameLower) {
+						return "", fmt.Errorf("collection specifies <FILTER>%s</FILTER> but no matching <SYSTEM TYPE=\"Formulae\" NAME=\"%s\"> exists in XML; causes Tally to crash with 'Can not understand, bad formula'", fName, fName)
+					}
 				}
 			}
 		}
@@ -382,11 +571,10 @@ func ParseImportResult(raw []byte) *ImportResult {
 
 // IsMutatingXML returns true if an XML envelope appears to modify Tally data (Import / Create / Alter / Delete).
 func IsMutatingXML(xmlContent string) bool {
-	upper := strings.ToUpper(xmlContent)
-	return strings.Contains(upper, "<TALLYREQUEST>IMPORT</TALLYREQUEST>") ||
-		strings.Contains(upper, `ACTION="CREATE"`) ||
-		strings.Contains(upper, `ACTION="ALTER"`) ||
-		strings.Contains(upper, `ACTION="DELETE"`) ||
-		strings.Contains(upper, `ACTION="CANCEL"`)
+	return containsFoldASCIIString(xmlContent, "<TALLYREQUEST>IMPORT</TALLYREQUEST>") ||
+		containsFoldASCIIString(xmlContent, `ACTION="CREATE"`) ||
+		containsFoldASCIIString(xmlContent, `ACTION="ALTER"`) ||
+		containsFoldASCIIString(xmlContent, `ACTION="DELETE"`) ||
+		containsFoldASCIIString(xmlContent, `ACTION="CANCEL"`)
 }
 

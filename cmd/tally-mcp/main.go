@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,6 +34,12 @@ var (
 )
 
 func main() {
+	// Tune GC for a leaner idle memory footprint as a long-running background tray daemon,
+	// while respecting any explicit GOGC setting from the user's environment.
+	if os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(50)
+	}
+
 	// Step 0: Attach to parent console on Windows if invoked from cmd/PowerShell
 	tray.AttachParentConsole()
 
@@ -389,6 +396,9 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
+	// Periodically evict expired master-data cache entries so idle RAM stays low
+	tallyClient.Cache().StartCleanup(ctx, 0)
+
 	if mdnsAdv != nil {
 		srv.SetMDNSStatusProvider(mdnsAdv.Status)
 		go func() {
@@ -559,15 +569,15 @@ func main() {
 			return creds.UserEmail, cfg.Relay.Enabled, nil
 		},
 		ListBrowsers: func() (*tray.BrowserOption, []tray.BrowserOption) {
+			last, installed := relay.DetectBrowsers()
 			var lastOpt *tray.BrowserOption
-			if last := relay.DetectLastActiveBrowser(); last != nil {
+			if last != nil {
 				lastOpt = &tray.BrowserOption{
 					ID:   last.ID,
 					Name: last.Name,
 					Path: last.Path,
 				}
 			}
-			installed := relay.DetectInstalledBrowsers()
 			opts := make([]tray.BrowserOption, 0, len(installed))
 			for _, b := range installed {
 				opts = append(opts, tray.BrowserOption{
@@ -674,10 +684,14 @@ func printBanner(cfg *config.Config, configPath string, activePort int, portChan
 	if cfg.Tally.AutoStart {
 		fmt.Printf("  • Auto-Start:     Enabled (Auto-launches Tally if stopped)\n")
 	}
-	if tray.IsFirewallRuleConfigured() {
-		fmt.Printf("  • Win Firewall:   Allowed (Inbound TCP rule active)\n")
+	if known, allowed := tray.FirewallRuleStatusCached(); known {
+		if allowed {
+			fmt.Printf("  • Win Firewall:   Allowed (Inbound TCP rule active)\n")
+		} else {
+			fmt.Printf("  • Win Firewall:   Not configured (Use tray menu -> 'Allow through Windows Firewall' or run --firewall allow)\n")
+		}
 	} else {
-		fmt.Printf("  • Win Firewall:   Not configured (Use tray menu -> 'Allow through Windows Firewall' or run --firewall allow)\n")
+		fmt.Printf("  • Win Firewall:   Checking in background (run --firewall status to inspect)\n")
 	}
 	fmt.Printf("  • GitHub Repo:    %s\n", cfg.Updater.GitHubRepo)
 

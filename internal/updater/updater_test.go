@@ -45,28 +45,39 @@ func TestIsNewerVersion(t *testing.T) {
 }
 
 func TestSelectMatchingAsset(t *testing.T) {
+	// GitHub returns assets sorted alphabetically (.exe before .zip); updater must prefer .zip
 	assets := []updater.GitHubAsset{
 		{Name: "checksums.txt"},
-		{Name: "tally-mcp-windows-amd64.zip"},
 		{Name: "tally-mcp-windows-amd64.exe"},
-		{Name: "tally-mcp-windows-arm64.zip"},
+		{Name: "tally-mcp-windows-amd64.zip"},
 		{Name: "tally-mcp-windows-arm64.exe"},
+		{Name: "tally-mcp-windows-arm64.zip"},
 	}
 
 	winAsset, err := updater.SelectMatchingAssetForPlatform(assets, "windows", "amd64")
 	if err != nil {
 		t.Fatalf("failed to select windows/amd64 asset: %v", err)
 	}
-	if !strings.Contains(winAsset.Name, "windows") || !strings.Contains(winAsset.Name, "amd64") {
-		t.Fatalf("unexpected windows/amd64 asset: %s", winAsset.Name)
+	if winAsset.Name != "tally-mcp-windows-amd64.zip" {
+		t.Fatalf("expected compressed .zip asset tally-mcp-windows-amd64.zip, got %s", winAsset.Name)
 	}
 
 	armAsset, err := updater.SelectMatchingAssetForPlatform(assets, "windows", "arm64")
 	if err != nil {
 		t.Fatalf("failed to select windows/arm64 asset: %v", err)
 	}
-	if !strings.Contains(armAsset.Name, "arm64") {
-		t.Fatalf("unexpected windows/arm64 asset: %s", armAsset.Name)
+	if armAsset.Name != "tally-mcp-windows-arm64.zip" {
+		t.Fatalf("expected compressed .zip asset tally-mcp-windows-arm64.zip, got %s", armAsset.Name)
+	}
+
+	// Fallback to .exe when no .zip is available
+	exeOnly := []updater.GitHubAsset{
+		{Name: "checksums.txt"},
+		{Name: "tally-mcp-windows-amd64.exe"},
+	}
+	fallbackAsset, err := updater.SelectMatchingAssetForPlatform(exeOnly, "windows", "amd64")
+	if err != nil || fallbackAsset.Name != "tally-mcp-windows-amd64.exe" {
+		t.Fatalf("expected .exe fallback when no .zip exists, got %+v err=%v", fallbackAsset, err)
 	}
 
 	// Non-Windows platforms must NOT fall through to Windows .exe/.zip assets
