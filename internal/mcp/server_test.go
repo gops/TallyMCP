@@ -18,6 +18,7 @@ import (
 	mcppkg "tally-mcp/internal/mcp"
 	"tally-mcp/internal/mdns"
 	"tally-mcp/internal/tally"
+	"tally-mcp/internal/updater"
 )
 
 type mockRoundTripper func(req *http.Request) *http.Response
@@ -75,6 +76,16 @@ func TestStreamableHTTPEndpoint(t *testing.T) {
 			Port:     port,
 		}
 	})
+	srv.SetUpdaterStatusProvider(func() updater.AutoStatus {
+		return updater.AutoStatus{
+			State:               updater.StateError,
+			CurrentVersion:      "v1.0.31",
+			LatestVersion:       "v1.0.33",
+			UpdateAvailable:     true,
+			ConsecutiveFailures: 2,
+			LastError:           "staged binary smoke test failed: context deadline exceeded",
+		}
+	})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -125,6 +136,14 @@ func TestStreamableHTTPEndpoint(t *testing.T) {
 		}
 		if mdnsInfo["enabled"] != true || mdnsInfo["service"] != "_tally-mcp._tcp" || mdnsInfo["instance"] != "TallyMCP-TEST-HOST" {
 			t.Errorf("unexpected mdns info in /health: %v", mdnsInfo)
+		}
+
+		updInfo, ok := body["auto_update"].(map[string]any)
+		if !ok {
+			t.Fatalf("expected 'auto_update' object in /health response, got: %v", body["auto_update"])
+		}
+		if updInfo["state"] != "error" || updInfo["latest_version"] != "v1.0.33" || !strings.Contains(fmt.Sprint(updInfo["last_error"]), "smoke test failed") {
+			t.Errorf("unexpected auto_update info in /health: %v", updInfo)
 		}
 	})
 

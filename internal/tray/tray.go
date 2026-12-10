@@ -6,6 +6,18 @@ import (
 	"strings"
 )
 
+// UpdateStatus describes the current auto-updater state for the system tray menu and tooltip.
+type UpdateStatus struct {
+	State               string
+	CurrentVersion      string
+	LatestVersion       string
+	UpdateAvailable     bool
+	DownloadProgress    int
+	PendingRestart      bool
+	ConsecutiveFailures int
+	LastError           string
+}
+
 // RelayStatus describes the current 1erp.work cloud relay state for the system tray menu.
 type RelayStatus struct {
 	Enabled   bool
@@ -84,6 +96,104 @@ func FormatRelayMenuStatus(status RelayStatus, loginInProgress bool) string {
 	}
 }
 
+// FormatUpdateMenuStatus returns a concise single-line auto-update status for the tray menu.
+func FormatUpdateMenuStatus(status UpdateStatus) string {
+	switch status.State {
+	case "error":
+		errMsg := strings.TrimSpace(status.LastError)
+		errMsg = strings.ReplaceAll(errMsg, "\r", " ")
+		errMsg = strings.ReplaceAll(errMsg, "\n", " ")
+		runes := []rune(errMsg)
+		if len(runes) > 72 {
+			errMsg = string(runes[:69]) + "..."
+		}
+		ver := strings.TrimSpace(status.LatestVersion)
+		switch {
+		case ver != "" && errMsg != "":
+			return fmt.Sprintf("⚠️ Update (%s): %s", ver, errMsg)
+		case errMsg != "":
+			return fmt.Sprintf("⚠️ Update Error: %s", errMsg)
+		default:
+			return "⚠️ Update Error (click for details)"
+		}
+	case "checking":
+		return "🔄 Updates: Checking..."
+	case "downloading":
+		if status.LatestVersion != "" && status.DownloadProgress > 0 {
+			return fmt.Sprintf("⬇️ Updating to %s (%d%%)...", status.LatestVersion, status.DownloadProgress)
+		}
+		if status.LatestVersion != "" {
+			return fmt.Sprintf("⬇️ Downloading %s...", status.LatestVersion)
+		}
+		return "⬇️ Downloading update..."
+	case "installing":
+		if status.LatestVersion != "" {
+			return fmt.Sprintf("⚙️ Installing %s...", status.LatestVersion)
+		}
+		return "⚙️ Installing update..."
+	case "restarting":
+		if status.LatestVersion != "" {
+			return fmt.Sprintf("🔁 Restarting into %s...", status.LatestVersion)
+		}
+		return "🔁 Restarting after update..."
+	case "update_available":
+		if status.LatestVersion != "" {
+			return fmt.Sprintf("⬆️ Update Available: %s", status.LatestVersion)
+		}
+		return "⬆️ Update Available"
+	case "up_to_date":
+		return "✅ Updates: Up to date"
+	default:
+		if status.UpdateAvailable && status.LatestVersion != "" {
+			return fmt.Sprintf("⬆️ Update Available: %s", status.LatestVersion)
+		}
+		return "🔄 Updates: Idle"
+	}
+}
+
+// FormatTrayTooltip returns a Win32-safe tooltip string (<= 120 runes) reflecting server port and update status.
+func FormatTrayTooltip(cfg Config, status *UpdateStatus) string {
+	var base string
+	if cfg.Port > 0 {
+		base = fmt.Sprintf("Tally MCP (%s) :%d", cfg.Version, cfg.Port)
+	} else {
+		base = fmt.Sprintf("Tally MCP Server (%s)", cfg.Version)
+	}
+	if status != nil {
+		switch status.State {
+		case "error":
+			if status.LatestVersion != "" {
+				base = fmt.Sprintf("%s - Update %s failed", base, status.LatestVersion)
+			} else {
+				base += " - Update error"
+			}
+		case "downloading":
+			if status.LatestVersion != "" && status.DownloadProgress > 0 {
+				base = fmt.Sprintf("Tally MCP (Downloading %s: %d%%)", status.LatestVersion, status.DownloadProgress)
+			} else if status.LatestVersion != "" {
+				base = fmt.Sprintf("Tally MCP (Downloading %s...)", status.LatestVersion)
+			}
+		case "installing":
+			if status.LatestVersion != "" {
+				base = fmt.Sprintf("Tally MCP (Installing %s...)", status.LatestVersion)
+			}
+		case "restarting":
+			if status.LatestVersion != "" {
+				base = fmt.Sprintf("Tally MCP (Restarting into %s...)", status.LatestVersion)
+			}
+		case "update_available":
+			if status.LatestVersion != "" {
+				base = fmt.Sprintf("%s - Update %s ready", base, status.LatestVersion)
+			}
+		}
+	}
+	runes := []rune(base)
+	if len(runes) > 120 {
+		return string(runes[:117]) + "..."
+	}
+	return base
+}
+
 // Config holds configuration parameters and callbacks for the system tray application.
 type Config struct {
 	Version         string
@@ -93,6 +203,7 @@ type Config struct {
 	ListenURL       string
 	TallyURL        string
 	ConfigPath      string
+	LogPath         string
 	GitHubRepo      string
 	OnStartTally    func(ctx context.Context) (status, msg string, err error)
 	Get1ERPStatus   func() RelayStatus
@@ -100,6 +211,7 @@ type Config struct {
 	On1ERPLogout    func(ctx context.Context) error
 	ListBrowsers    func() (lastActive *BrowserOption, installed []BrowserOption)
 	CopyToClipboard func(text string) error
+	GetUpdateStatus func() UpdateStatus
 	OnCheckUpdate   func(ctx context.Context) (hasUpdate bool, newVersion string, releaseNotes string, err error)
 	OnApplyUpdate   func(ctx context.Context, progressFn func(downloaded, total int64)) error
 	OnRestart       func() error

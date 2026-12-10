@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"log"
 	"net"
 	"net/http"
@@ -1126,6 +1127,7 @@ func (s *Server) RunSSEWithListener(ctx context.Context, listener net.Listener) 
       <li><strong>Auto-start Tally:</strong> %s</li>
       <li><strong>Authentication:</strong> %s</li>
       <li><strong>1erp.work Cloud Relay:</strong> %s</li>
+      <li><strong>Auto-Update:</strong> %s</li>
     </ul>
 
     <h3>Modern MCP Client Configuration (Cursor / Windsurf / VS Code):</h3>
@@ -1184,6 +1186,23 @@ func (s *Server) RunSSEWithListener(ctx context.Context, listener net.Listener) 
 					return `<span style="color:#f59e0b;">○ Reconnecting...</span>`
 				}
 				return `<span style="color:#94a3b8;">○ Not connected (Right-click tray → 'Log in to 1erp.work...' or run <code>--1erp-login</code>)</span>`
+			}
+		}(), func() string {
+			upd := s.getUpdaterStatus()
+			if upd == nil {
+				return "Not configured"
+			}
+			switch upd.State {
+			case updater.StateError:
+				return fmt.Sprintf(`<span style="color:#ef4444;">⚠️ Error (%s): %s</span>`, html.EscapeString(upd.LatestVersion), html.EscapeString(upd.LastError))
+			case updater.StateUpdateAvailable:
+				return fmt.Sprintf(`<span style="color:#38bdf8;">⬆ Update available: %s</span>`, html.EscapeString(upd.LatestVersion))
+			case updater.StateDownloading, updater.StateInstalling, updater.StateRestarting:
+				return fmt.Sprintf(`<span style="color:#38bdf8;">⟳ %s (%s)</span>`, html.EscapeString(string(upd.State)), html.EscapeString(upd.LatestVersion))
+			case updater.StateUpToDate:
+				return `<span style="color:#10b981;">● Up to date</span>`
+			default:
+				return fmt.Sprintf("Idle (%s)", html.EscapeString(string(upd.State)))
 			}
 		}(), port, port)
 	})

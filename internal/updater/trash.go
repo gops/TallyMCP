@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-var staleUpdateTempRegex = regexp.MustCompile(`^(update|extracted)-[0-9]+\.tmp$`)
+var staleUpdateTempRegex = regexp.MustCompile(`^(update|extracted)-[0-9]+\.(tmp|exe)$`)
 
 // CleanupOldBinary safely cleans up leftover files from a previous update (such as
 // <exe>.old and stale update-*.tmp / extracted-*.tmp files). It tries moving them to

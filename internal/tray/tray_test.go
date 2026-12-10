@@ -1,6 +1,9 @@
 package tray
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestFormatRelayMenuStatus(t *testing.T) {
 	tests := []struct {
@@ -75,5 +78,36 @@ func TestFormatLoginPrimaryLabel(t *testing.T) {
 	}
 	if got := FormatLoginPrimaryLabel(&BrowserOption{ID: "edge", Name: "Microsoft Edge"}); got != "🔐 Log in to 1erp.work (Microsoft Edge)..." {
 		t.Errorf("FormatLoginPrimaryLabel(edge) = %q", got)
+	}
+}
+
+func TestFormatUpdateMenuStatusAndTooltip(t *testing.T) {
+	errSt := UpdateStatus{
+		State:         "error",
+		LatestVersion: "v1.0.33",
+		LastError:     "staged binary smoke test failed: " + strings.Repeat("x", 100),
+	}
+	menuLabel := FormatUpdateMenuStatus(errSt)
+	if !strings.HasPrefix(menuLabel, "⚠️ Update (v1.0.33): ") || !strings.HasSuffix(menuLabel, "...") {
+		t.Errorf("unexpected truncated error menu label: %q", menuLabel)
+	}
+
+	if got := FormatUpdateMenuStatus(UpdateStatus{State: "up_to_date"}); got != "✅ Updates: Up to date" {
+		t.Errorf("unexpected up_to_date menu label: %q", got)
+	}
+	if got := FormatUpdateMenuStatus(UpdateStatus{State: "update_available", LatestVersion: "v1.0.34"}); got != "⬆️ Update Available: v1.0.34" {
+		t.Errorf("unexpected update_available menu label: %q", got)
+	}
+	if got := FormatUpdateMenuStatus(UpdateStatus{State: "downloading", LatestVersion: "v1.0.34", DownloadProgress: 42}); got != "⬇️ Updating to v1.0.34 (42%)..." {
+		t.Errorf("unexpected downloading menu label: %q", got)
+	}
+
+	cfg := Config{Version: "v1.0.31", Port: 8080}
+	tip := FormatTrayTooltip(cfg, &errSt)
+	if !strings.Contains(tip, "Update v1.0.33 failed") {
+		t.Errorf("expected error in tooltip, got %q", tip)
+	}
+	if len([]rune(tip)) > 120 {
+		t.Errorf("tooltip exceeds 120 runes: %d", len([]rune(tip)))
 	}
 }

@@ -116,9 +116,10 @@ type UpdaterConfig struct {
 	ExposeMCPTools bool `yaml:"expose_mcp_tools"`
 }
 
-// LogConfig defines logging verbosity.
+// LogConfig defines logging verbosity and optional persistent log file path.
 type LogConfig struct {
 	Level string `yaml:"level"` // "debug", "info", "warn", "error"
+	File  string `yaml:"file"`  // optional override path for rotating log file
 }
 
 // DefaultConfig returns default configuration settings.
@@ -351,6 +352,9 @@ func applyEnvOverrides(cfg *Config) {
 	if val := os.Getenv("TALLY_STRICT_ACCOUNTING_RULES"); val != "" {
 		valLower := strings.ToLower(strings.TrimSpace(val))
 		cfg.Tally.StrictAccountingRules = valLower == "true" || valLower == "1" || valLower == "yes" || valLower == "on"
+	}
+	if val := os.Getenv("TALLY_LOG_FILE"); val != "" {
+		cfg.Log.File = strings.TrimSpace(val)
 	}
 }
 

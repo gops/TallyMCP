@@ -121,3 +121,15 @@ func scheduleWindowsRestart(exePath, workDir string, args []string, pid int) err
 	_ = fallback.Process.Release()
 	return nil
 }
+
+// configureHiddenCmd hides the console window for background child invocations
+// (such as smoke-testing a staged binary) while preserving stdout/stderr pipes.
+func configureHiddenCmd(cmd *exec.Cmd) {
+	if cmd == nil {
+		return
+	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		CreationFlags: winCreateNoWindow,
+		HideWindow:    true,
+	}
+}

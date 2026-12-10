@@ -436,3 +436,87 @@ func TestVerifyFileChecksum(t *testing.T) {
 		t.Fatalf("expected missing checksum entry error")
 	}
 }
+
+func TestAutoUpdater_StartupDelayAndErrorPreservation(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(updater.GitHubRelease{
+			TagName: "v1.2.0",
+			Assets: []updater.GitHubAsset{
+				{Name: "tally-mcp-" + runtime.GOOS + "-" + runtime.GOARCH + ".zip", BrowserDownloadURL: "https://example.com/v1.2.0.zip"},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	// 1. StartupDelay respects context cancellation before firing.
+	var checked atomic.Bool
+	auCancel := updater.NewAutoUpdater(updater.AutoConfig{
+		CurrentVersion: "v1.0.0",
+		Repo:           "gops/TallyMCP",
+		APIBaseURL:     srv.URL,
+		CheckOnStartup: true,
+		StartupDelay:   500 * time.Millisecond,
+		Logf:           func(string, ...any) {},
+		ApplyFn: func(ctx context.Context, info *updater.UpdateInfo) error {
+			checked.Store(true)
+			return nil
+		},
+	})
+	ctxCancel, cancel := context.WithCancel(context.Background())
+	doneCancel := make(chan struct{})
+	go func() {
+		defer close(doneCancel)
+		auCancel.Run(ctxCancel)
+	}()
+	time.Sleep(25 * time.Millisecond)
+	cancel()
+	select {
+	case <-doneCancel:
+	case <-time.After(time.Second):
+		t.Fatalf("AutoUpdater.Run did not exit promptly on context cancel during StartupDelay")
+	}
+	if checked.Load() {
+		t.Errorf("expected ApplyFn not to run when canceled during StartupDelay")
+	}
+
+	// 2. StartupDelay fires check and preserves StateError + LastError across backoff polls.
+	var errCallbackCount atomic.Int32
+	var lastCallbackErr atomic.Value
+	au := updater.NewAutoUpdater(updater.AutoConfig{
+		CurrentVersion: "v1.0.0",
+		Repo:           "gops/TallyMCP",
+		APIBaseURL:     srv.URL,
+		CheckOnStartup: true,
+		StartupDelay:   20 * time.Millisecond,
+		Interval:       time.Minute,
+		AutoApply:      true,
+		Logf:           func(string, ...any) {},
+		ApplyFn: func(ctx context.Context, info *updater.UpdateInfo) error {
+			return errors.New("smoke test failed")
+		},
+		OnErrorFn: func(info *updater.UpdateInfo, err error) {
+			errCallbackCount.Add(1)
+			lastCallbackErr.Store(err.Error())
+		},
+	})
+
+	// Trigger two failures to engage backoff, then a 3rd poll while backed off.
+	au.CheckOnce(context.Background())
+	au.CheckOnce(context.Background())
+	au.CheckOnce(context.Background())
+
+	st := au.Status()
+	if st.State != updater.StateError {
+		t.Errorf("expected StateError to be preserved during backoff, got %q", st.State)
+	}
+	if !strings.Contains(st.LastError, "smoke test failed") {
+		t.Errorf("expected LastError to be preserved during backoff, got %q", st.LastError)
+	}
+	if errCallbackCount.Load() != 1 {
+		t.Errorf("expected OnErrorFn to fire once (throttled for identical message), got %d", errCallbackCount.Load())
+	}
+	if got, _ := lastCallbackErr.Load().(string); got != "smoke test failed" {
+		t.Errorf("unexpected OnErrorFn error: %q", got)
+	}
+}

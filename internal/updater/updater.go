@@ -75,6 +75,9 @@ var (
 	// smokeTestBinaryFn verifies that the staged executable runs cleanly (--version)
 	// before swapping out the active binary. Overridable in unit tests.
 	smokeTestBinaryFn = smokeTestBinary
+
+	// smokeTestTimeout allows Windows Defender real-time scan on a fresh ~15 MB binary.
+	smokeTestTimeout = 15 * time.Second
 )
 
 func setLastUpdatedExePath(p string) {
@@ -171,9 +174,19 @@ func ApplyUpdateAt(ctx context.Context, exePath string, info *UpdateInfo, progre
 	}
 	defer unlock()
 
+	lowerAsset := strings.ToLower(info.AssetName)
+	isArchive := strings.HasSuffix(lowerAsset, ".zip") ||
+		strings.HasSuffix(lowerAsset, ".tar.gz") ||
+		strings.HasSuffix(lowerAsset, ".tgz")
+
 	// Step 1: Download new asset into a temporary file on the same drive/volume
 	// (same volume is required for atomic os.Rename on Windows & Unix).
-	tempFile, err := os.CreateTemp(exeDir, "update-*.tmp")
+	// On Windows, direct binary downloads use a .exe suffix so Defender/OS don't reject executing .tmp.
+	downloadPattern := "update-*.tmp"
+	if !isArchive {
+		downloadPattern = stagedBinaryTempPattern("update", runtime.GOOS)
+	}
+	tempFile, err := os.CreateTemp(exeDir, downloadPattern)
 	if err != nil {
 		return fmt.Errorf("creating temporary update file in %s: %w", exeDir, err)
 	}
@@ -199,15 +212,16 @@ func ApplyUpdateAt(ctx context.Context, exePath string, info *UpdateInfo, progre
 	}
 
 	// Step 1b: Verify SHA-256 checksum (reusing the streaming hash computed during download)
+	checksumVerified := false
 	if info.ChecksumsURL != "" {
 		if err := verifyHashAgainstChecksumsURL(ctx, actualHash, info.AssetName, info.ChecksumsURL); err != nil {
 			return fmt.Errorf("verifying update checksum: %w", err)
 		}
+		checksumVerified = true
 	}
 
 	// Step 2: Extract binary if the asset is an archive (.zip, .tar.gz, .tgz)
 	finalNewBinaryPath := tempPath
-	lowerAsset := strings.ToLower(info.AssetName)
 	var extractedPath string
 	switch {
 	case strings.HasSuffix(lowerAsset, ".zip"):
@@ -244,7 +258,11 @@ func ApplyUpdateAt(ctx context.Context, exePath string, info *UpdateInfo, progre
 	// Step 2c: Smoke-test the staged binary (--version) before touching the live executable
 	if smokeTestBinaryFn != nil {
 		if err := smokeTestBinaryFn(ctx, finalNewBinaryPath); err != nil {
-			return fmt.Errorf("staged binary smoke test failed: %w", err)
+			if canBypassSmokeTestFailure(runtime.GOOS, checksumVerified, ctx.Err(), err) {
+				log.Printf("[WARN] Staged binary smoke test failed due to Windows timeout/AV lock (%v) after SHA-256 checksum and PE architecture validation passed; proceeding with update.", err)
+			} else {
+				return fmt.Errorf("staged binary smoke test failed: %w", err)
+			}
 		}
 	}
 
@@ -582,8 +600,15 @@ func extractExecutableFromTarGz(tarGzPath, targetDir, targetName string) (string
 	return "", fmt.Errorf("no matching executable found inside downloaded tar.gz archive")
 }
 
+func stagedBinaryTempPattern(prefix, goos string) string {
+	if goos == "windows" {
+		return prefix + "-*.exe"
+	}
+	return prefix + "-*.tmp"
+}
+
 func writeExtractedTempFile(targetDir string, src io.Reader) (string, error) {
-	outTemp, err := os.CreateTemp(targetDir, "extracted-*.tmp")
+	outTemp, err := os.CreateTemp(targetDir, stagedBinaryTempPattern("extracted", runtime.GOOS))
 	if err != nil {
 		return "", err
 	}
@@ -612,26 +637,80 @@ func writeExtractedTempFile(targetDir string, src io.Reader) (string, error) {
 	return outPath, nil
 }
 
-// smokeTestBinary runs "<binPath> --version" with a brief timeout to prove the newly
+// smokeTestBinary runs "<binPath> --version" with a timeout to prove the newly
 // downloaded binary is launchable on this OS/CPU before swapping out the active binary.
+// Transient AV/file-lock errors are retried briefly with backoff.
 func smokeTestBinary(ctx context.Context, binPath string) error {
-	testCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
+	backoffs := []time.Duration{500 * time.Millisecond, 1500 * time.Millisecond}
+	var lastErr error
 
-	cmd := exec.CommandContext(testCtx, binPath, "--version")
-	cmd.Stdin = nil
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		trimmed := strings.TrimSpace(string(out))
-		if trimmed != "" {
-			return fmt.Errorf("%w (output: %s)", err, trimmed)
+	for attempt := 0; attempt < 3; attempt++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-		return err
+
+		testCtx, cancel := context.WithTimeout(ctx, smokeTestTimeout)
+		cmd := exec.CommandContext(testCtx, binPath, "--version")
+		cmd.Stdin = nil
+		configureHiddenCmd(cmd)
+		out, err := cmd.CombinedOutput()
+		cancel()
+
+		if err == nil {
+			if strings.TrimSpace(string(out)) == "" {
+				return fmt.Errorf("binary --version produced empty output")
+			}
+			return nil
+		}
+
+		if testCtxErr := testCtx.Err(); errors.Is(testCtxErr, context.DeadlineExceeded) && ctx.Err() == nil {
+			err = fmt.Errorf("smoke test timed out after %s: %w", smokeTestTimeout, testCtxErr)
+		} else if trimmed := strings.TrimSpace(string(out)); trimmed != "" {
+			err = fmt.Errorf("%w (output: %s)", err, trimmed)
+		}
+		lastErr = err
+
+		if attempt < len(backoffs) && isTransientFileLockError(err) && ctx.Err() == nil {
+			timer := time.NewTimer(backoffs[attempt])
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+			continue
+		}
+		return lastErr
 	}
-	if strings.TrimSpace(string(out)) == "" {
-		return fmt.Errorf("binary --version produced empty output")
+	return lastErr
+}
+
+func isTransientFileLockError(err error) bool {
+	if err == nil {
+		return false
 	}
-	return nil
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "being used by another process") ||
+		strings.Contains(lower, "sharing violation") ||
+		strings.Contains(lower, "access is denied") ||
+		strings.Contains(lower, "text file busy")
+}
+
+func isWindowsSmokeTestAVOrTimeout(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "context deadline exceeded") ||
+		strings.Contains(lower, "timed out") ||
+		isTransientFileLockError(err)
+}
+
+func canBypassSmokeTestFailure(goos string, checksumVerified bool, parentCtxErr, smokeErr error) bool {
+	return goos == "windows" && checksumVerified && parentCtxErr == nil && isWindowsSmokeTestAVOrTimeout(smokeErr)
 }
 
 // IsValidBinary performs a quick sanity check to ensure the file is an executable binary

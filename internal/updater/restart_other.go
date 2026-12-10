@@ -5,6 +5,7 @@ package updater
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"syscall"
 )
@@ -33,3 +34,5 @@ func CompleteRestart() error {
 	}
 	return nil
 }
+
+func configureHiddenCmd(_ *exec.Cmd) {}

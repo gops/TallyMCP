@@ -35,6 +35,7 @@ type AutoConfig struct {
 	Repo           string
 	APIBaseURL     string
 	CheckOnStartup bool
+	StartupDelay   time.Duration
 	Interval       time.Duration
 	AutoApply      bool
 
@@ -42,6 +43,7 @@ type AutoConfig struct {
 	OnAvailableFn func(info *UpdateInfo)
 	OnUpdatingFn  func(info *UpdateInfo)
 	OnRestartFn   func(info *UpdateInfo) error
+	OnErrorFn     func(info *UpdateInfo, err error)
 	Logf          func(format string, args ...any)
 }
 
@@ -146,6 +148,16 @@ func (u *AutoUpdater) Run(ctx context.Context) {
 	}
 
 	if u.cfg.CheckOnStartup {
+		if u.cfg.StartupDelay > 0 {
+			u.updateNextCheckAt(time.Now().UTC().Add(u.cfg.StartupDelay))
+			timer := time.NewTimer(u.cfg.StartupDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
 		if u.CheckOnce(ctx) {
 			return
 		}
@@ -275,8 +287,6 @@ func (u *AutoUpdater) CheckOnce(ctx context.Context) bool {
 		return false
 	}
 
-	u.clearError()
-
 	var checksumsURL string
 	for _, a := range rel.Assets {
 		if strings.EqualFold(a.Name, "checksums.txt") {
@@ -305,6 +315,7 @@ func (u *AutoUpdater) CheckOnce(ctx context.Context) bool {
 	u.mu.Unlock()
 
 	if !info.HasUpdate {
+		u.clearError()
 		u.mu.Lock()
 		u.lastETag = newETag
 		u.state = StateUpToDate
@@ -313,6 +324,7 @@ func (u *AutoUpdater) CheckOnce(ctx context.Context) bool {
 	}
 
 	if !u.cfg.AutoApply {
+		u.clearError()
 		u.mu.Lock()
 		u.lastETag = newETag
 		u.state = StateUpdateAvailable
@@ -336,7 +348,11 @@ func (u *AutoUpdater) CheckOnce(ctx context.Context) bool {
 		u.applyBackoffUntil = time.Time{}
 	}
 	if !u.applyBackoffUntil.IsZero() && time.Now().UTC().Before(u.applyBackoffUntil) {
-		u.state = StateUpdateAvailable
+		if u.lastErrMsg != "" {
+			u.state = StateError
+		} else {
+			u.state = StateUpdateAvailable
+		}
 		u.mu.Unlock()
 		return false
 	}
@@ -360,12 +376,15 @@ func (u *AutoUpdater) CheckOnce(ctx context.Context) bool {
 		}
 		// Do not advance ETag on failure so the next poll retries cleanly after backoff.
 		u.recordApplyFailure(info.LatestVersion)
-		u.logThrottledError(fmt.Sprintf("Auto-update to %s failed: %v", info.LatestVersion, err))
+		if u.logThrottledError(fmt.Sprintf("Auto-update to %s failed: %v", info.LatestVersion, err)) && u.cfg.OnErrorFn != nil {
+			u.cfg.OnErrorFn(info, err)
+		}
 		return false
 	}
 
 	u.mu.Lock()
 	u.lastETag = newETag
+	u.lastErrMsg = ""
 	u.consecutiveFailures = 0
 	u.failedTag = ""
 	u.applyBackoffUntil = time.Time{}
@@ -379,7 +398,10 @@ func (u *AutoUpdater) CheckOnce(ctx context.Context) bool {
 	if u.cfg.OnRestartFn != nil {
 		if err := u.cfg.OnRestartFn(info); err != nil {
 			u.setState(StateError)
-			u.cfg.Logf("[ERROR] Automatic restart after update to %s failed: %v", info.LatestVersion, err)
+			u.logThrottledError(fmt.Sprintf("Automatic restart after update to %s failed: %v", info.LatestVersion, err))
+			if u.cfg.OnErrorFn != nil {
+				u.cfg.OnErrorFn(info, err)
+			}
 			return false
 		}
 		return true
@@ -424,7 +446,7 @@ func (u *AutoUpdater) setState(s AutoUpdateState) {
 	u.mu.Unlock()
 }
 
-func (u *AutoUpdater) logThrottledError(msg string) {
+func (u *AutoUpdater) logThrottledError(msg string) bool {
 	u.mu.Lock()
 	shouldLog := msg != u.lastErrMsg || time.Since(u.lastErrLogged) >= 5*time.Minute
 	if shouldLog {
@@ -436,6 +458,7 @@ func (u *AutoUpdater) logThrottledError(msg string) {
 	if shouldLog {
 		u.cfg.Logf("[WARN] %s", msg)
 	}
+	return shouldLog
 }
 
 func (u *AutoUpdater) clearError() {

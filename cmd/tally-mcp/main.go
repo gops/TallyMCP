@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"tally-mcp/internal/config"
+	"tally-mcp/internal/logging"
 	"tally-mcp/internal/mcp"
 	"tally-mcp/internal/mdns"
 	"tally-mcp/internal/relay"
@@ -33,7 +34,21 @@ var (
 	BuildDate = "unknown"
 )
 
+func isVersionOnlyArgs(args []string) bool {
+	if len(args) != 1 {
+		return false
+	}
+	return args[0] == "--version" || args[0] == "-version"
+}
+
 func main() {
+	// Handle --version before AttachParentConsole / logging / cleanup so -H=windowsgui
+	// redirected stdout is never lost and smoke-test child invocations have zero side effects.
+	if isVersionOnlyArgs(os.Args[1:]) {
+		fmt.Printf("tally-mcp %s (commit: %s, built: %s)\n", Version, Commit, BuildDate)
+		return
+	}
+
 	// Tune GC for a leaner idle memory footprint as a long-running background tray daemon,
 	// while respecting any explicit GOGC setting from the user's environment.
 	if os.Getenv("GOGC") == "" {
@@ -42,6 +57,14 @@ func main() {
 
 	// Step 0: Attach to parent console on Windows if invoked from cmd/PowerShell
 	tray.AttachParentConsole()
+
+	// Initialize persistent rotating file logging (essential for -H=windowsgui builds where stderr is discarded)
+	activeLogPath, logCloser, logErr := logging.Setup(os.Getenv("TALLY_LOG_FILE"), 0)
+	if logErr == nil && logCloser != nil {
+		defer func() {
+			_ = logCloser.Close()
+		}()
+	}
 
 	// Clean up any stale .old binary or temp files from a previous self-update
 	updater.CleanupOldBinary()
@@ -193,6 +216,19 @@ func main() {
 	}
 	if *url1ERPFlag != "" {
 		cfg.Relay.ServerURL = strings.TrimRight(*url1ERPFlag, "/")
+	}
+
+	// If config.yaml specifies a custom log file, switch the rotating file logger to it.
+	if cfg.Log.File != "" && cfg.Log.File != activeLogPath {
+		if newPath, newCloser, err := logging.Setup(cfg.Log.File, 0); err == nil && newCloser != nil {
+			if logCloser != nil {
+				_ = logCloser.Close()
+			}
+			activeLogPath = newPath
+			logCloser = newCloser
+		} else if err != nil {
+			log.Printf("[WARN] Failed to open configured log file %q: %v", cfg.Log.File, err)
+		}
 	}
 
 	// Handle 1erp.work login / logout / status flags
@@ -428,11 +464,20 @@ func main() {
 		return nil
 	}
 
+	dashPort := activePort
+	if dashPort == 0 {
+		dashPort = 8080
+	}
+	dashURL := fmt.Sprintf("http://localhost:%d", dashPort)
+
 	// Step 7a: Background auto-updater (checks every 5 minutes by default, auto-downloads, installs & restarts)
-	autoUpdater := updater.NewAutoUpdater(updater.AutoConfig{
+	// Delay startup check briefly so an immediate restart never races tray window / server creation.
+	var autoUpdater *updater.AutoUpdater
+	autoUpdater = updater.NewAutoUpdater(updater.AutoConfig{
 		CurrentVersion: Version,
 		Repo:           cfg.Updater.GitHubRepo,
 		CheckOnStartup: cfg.Updater.CheckOnStartup,
+		StartupDelay:   5 * time.Second,
 		Interval:       time.Duration(cfg.Updater.CheckIntervalSeconds) * time.Second,
 		AutoApply:      cfg.Updater.AutoApply,
 		OnAvailableFn: func(info *updater.UpdateInfo) {
@@ -440,16 +485,25 @@ func main() {
 			log.Printf("🎉 A NEW VERSION IS AVAILABLE: %s (current: %s)", info.LatestVersion, Version)
 			log.Printf("   Run '%s --update' to apply the update.", filepath.Base(os.Args[0]))
 			log.Println("==================================================================")
+			tray.UpdateTooltip(fmt.Sprintf("Tally MCP (%s) :%d - Update %s ready", Version, dashPort, info.LatestVersion))
 		},
 		OnUpdatingFn: func(info *updater.UpdateInfo) {
 			tray.Notify("Tally MCP Auto-Update", fmt.Sprintf("Downloading and installing %s in background...", info.LatestVersion))
+			tray.UpdateTooltip(fmt.Sprintf("Tally MCP (Downloading %s...)", info.LatestVersion))
 		},
 		OnRestartFn: func(info *updater.UpdateInfo) error {
 			tray.Notify("Tally MCP Updated", fmt.Sprintf("Installed %s. Closing connections and restarting...", info.LatestVersion))
 			return requestRestart(cfg.Server.Transport == "stdio")
 		},
+		OnErrorFn: func(info *updater.UpdateInfo, err error) {
+			tray.NotifyError("Tally MCP Auto-Update Failed", fmt.Sprintf("Failed to update to %s: %v", info.LatestVersion, err))
+			tray.UpdateTooltip(fmt.Sprintf("Tally MCP (%s) :%d - Update %s failed", Version, dashPort, info.LatestVersion))
+		},
 	})
 	srv.SetUpdaterStatusProvider(autoUpdater.Status)
+	if activeLogPath != "" {
+		log.Printf("[INFO] Logging to %s", activeLogPath)
+	}
 	if !cfg.Updater.AutoApply {
 		log.Printf("[WARN] Auto-update auto_apply is disabled (config=%q). Set updater.auto_apply: true to receive automatic updates.", configPath)
 	}
@@ -554,12 +608,6 @@ func main() {
 		updateMu       sync.Mutex
 	)
 
-	dashPort := activePort
-	if dashPort == 0 {
-		dashPort = 8080
-	}
-	dashURL := fmt.Sprintf("http://localhost:%d", dashPort)
-
 	trayCfg := tray.Config{
 		Version:      Version,
 		Port:         activePort,
@@ -568,7 +616,21 @@ func main() {
 		ListenURL:    dashURL,
 		TallyURL:     cfg.Tally.URL,
 		ConfigPath:   configPath,
+		LogPath:      activeLogPath,
 		GitHubRepo:   cfg.Updater.GitHubRepo,
+		GetUpdateStatus: func() tray.UpdateStatus {
+			st := autoUpdater.Status()
+			return tray.UpdateStatus{
+				State:               string(st.State),
+				CurrentVersion:      st.CurrentVersion,
+				LatestVersion:       st.LatestVersion,
+				UpdateAvailable:     st.UpdateAvailable,
+				DownloadProgress:    st.DownloadProgress,
+				PendingRestart:      st.PendingRestart,
+				ConsecutiveFailures: st.ConsecutiveFailures,
+				LastError:           st.LastError,
+			}
+		},
 		OnStartTally: func(c context.Context) (string, string, error) {
 			res, err := tallyClient.StartTally(c, "", 30*time.Second)
 			if err != nil {

@@ -117,6 +117,8 @@ const (
 	id1ERPLoginDefault = 2015
 	id1ERPCopyActive   = 2016
 	id1ERPCancelLogin  = 2017
+	idUpdateStatus     = 2018
+	idOpenLog          = 2019
 	id1ERPBrowserBase  = 2100
 	id1ERPBrowserMax   = 2120
 )
@@ -291,10 +293,24 @@ func openFile(path string) {
 
 // Notify displays a system tray balloon notification if the tray window is active.
 func Notify(title, message string) {
-	showTrayBalloon(title, message)
+	showTrayBalloonFlags(title, message, NIIF_INFO)
+}
+
+// NotifyError displays an error balloon notification if the tray window is active.
+func NotifyError(title, message string) {
+	showTrayBalloonFlags(title, message, NIIF_ERROR)
+}
+
+// UpdateTooltip updates the system tray icon hover tooltip if the tray window is active.
+func UpdateTooltip(tip string) {
+	updateTrayTooltip(tip)
 }
 
 func showTrayBalloon(title, msg string) {
+	showTrayBalloonFlags(title, msg, NIIF_INFO)
+}
+
+func showTrayBalloonFlags(title, msg string, flags uint32) {
 	trayMu.Lock()
 	defer trayMu.Unlock()
 	if currentHwnd == 0 {
@@ -303,7 +319,7 @@ func showTrayBalloon(title, msg string) {
 	currentNID.uFlags = NIF_INFO
 	currentNID.szInfoTitle = stringToUTF16Array64(title)
 	currentNID.szInfo = stringToUTF16Array256(msg)
-	currentNID.dwInfoFlags = NIIF_INFO
+	currentNID.dwInfoFlags = flags
 	procShell_NotifyIconW.Call(NIM_MODIFY, uintptr(unsafe.Pointer(&currentNID)))
 }
 
@@ -482,6 +498,12 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 			cfgText, _ := syscall.UTF16PtrFromString("📄 Open config.yaml")
 			procAppendMenuW.Call(hMenu, MF_STRING, idOpenConfig, uintptr(unsafe.Pointer(cfgText)))
 
+			if cfg.LogPath != "" {
+				logText, _ := syscall.UTF16PtrFromString("📋 Open Log File")
+				procAppendMenuW.Call(hMenu, MF_STRING, idOpenLog, uintptr(unsafe.Pointer(logText)))
+				runtime.KeepAlive(logText)
+			}
+
 			procAppendMenuW.Call(hMenu, MF_SEPARATOR, 0, 0)
 
 			// Allow through Windows Firewall (use cached state so right-click never blocks on netsh.exe)
@@ -499,6 +521,18 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 			}
 			autoStartText, _ := syscall.UTF16PtrFromString("🚀 Start with Windows")
 			procAppendMenuW.Call(hMenu, uintptr(autoStartFlags), idToggleAutoStart, uintptr(unsafe.Pointer(autoStartText)))
+
+			if cfg.GetUpdateStatus != nil {
+				updStatus := cfg.GetUpdateStatus()
+				updStatusText, _ := syscall.UTF16PtrFromString(FormatUpdateMenuStatus(updStatus))
+				updFlags := uintptr(MF_STRING | MF_DISABLED | MF_GRAYED)
+				if updStatus.State == "error" {
+					updFlags = uintptr(MF_STRING)
+				}
+				procAppendMenuW.Call(hMenu, updFlags, idUpdateStatus, uintptr(unsafe.Pointer(updStatusText)))
+				runtime.KeepAlive(updStatusText)
+				updateTrayTooltip(FormatTrayTooltip(cfg, &updStatus))
+			}
 
 			updText, _ := syscall.UTF16PtrFromString("🔄 Check for Updates...")
 			procAppendMenuW.Call(hMenu, MF_STRING, idCheckUpdate, uintptr(unsafe.Pointer(updText)))
@@ -635,6 +669,38 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 			} else {
 				openFile("config.yaml")
 			}
+
+		case idOpenLog:
+			if cfg.LogPath != "" {
+				openFile(cfg.LogPath)
+			}
+
+		case idUpdateStatus:
+			go func() {
+				if cfg.GetUpdateStatus == nil {
+					return
+				}
+				st := cfg.GetUpdateStatus()
+				if st.State != "error" {
+					return
+				}
+				titlePtr, _ := syscall.UTF16PtrFromString("Tally MCP - Auto-Update Error")
+				detail := fmt.Sprintf("Auto-update to %s failed:\n\n%s", st.LatestVersion, st.LastError)
+				if st.LatestVersion == "" {
+					detail = fmt.Sprintf("Auto-update check failed:\n\n%s", st.LastError)
+				}
+				if cfg.LogPath != "" {
+					detail += fmt.Sprintf("\n\nLog file: %s\n\nWould you like to open the log file?", cfg.LogPath)
+					msgPtr, _ := syscall.UTF16PtrFromString(detail)
+					res, _, _ := procMessageBoxW.Call(hwnd, uintptr(unsafe.Pointer(msgPtr)), uintptr(unsafe.Pointer(titlePtr)), MB_YESNO|MB_ICONERROR)
+					if res == IDYES {
+						openFile(cfg.LogPath)
+					}
+					return
+				}
+				msgPtr, _ := syscall.UTF16PtrFromString(detail)
+				procMessageBoxW.Call(hwnd, uintptr(unsafe.Pointer(msgPtr)), uintptr(unsafe.Pointer(titlePtr)), MB_OK|MB_ICONERROR)
+			}()
 
 		case idToggleFirewall:
 			go func() {
@@ -921,6 +987,10 @@ func start1ERPLogin(hwnd uintptr, cfg Config, req LoginRequest) {
 
 // Run creates the hidden window and notification area tray icon and runs the message loop.
 func Run(ctx context.Context, cfg Config) error {
+	if ctx.Err() != nil {
+		return nil
+	}
+
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
@@ -961,7 +1031,25 @@ func Run(ctx context.Context, cfg Config) error {
 	if hwnd == 0 {
 		return fmt.Errorf("failed to create tray window")
 	}
+
+	// Re-check context cancellation before registering the tray icon or entering GetMessageW
+	// so an immediate shutdown/restart never races window creation.
+	if ctx.Err() != nil {
+		procDestroyWindow.Call(hwnd)
+		return nil
+	}
+
+	trayMu.Lock()
 	currentHwnd = hwnd
+	trayMu.Unlock()
+
+	defer func() {
+		trayMu.Lock()
+		if currentHwnd == hwnd {
+			currentHwnd = 0
+		}
+		trayMu.Unlock()
+	}()
 
 	// Add icon to system tray
 	var nid notifyIconDataW
@@ -971,11 +1059,7 @@ func Run(ctx context.Context, cfg Config) error {
 	nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_INFO
 	nid.uCallbackMessage = WM_TRAYICON
 	nid.hIcon = hIcon
-	if cfg.Port > 0 {
-		nid.szTip = stringToUTF16Array128(fmt.Sprintf("Tally MCP (%s) :%d", cfg.Version, cfg.Port))
-	} else {
-		nid.szTip = stringToUTF16Array128(fmt.Sprintf("Tally MCP Server (%s)", cfg.Version))
-	}
+	nid.szTip = stringToUTF16Array128(FormatTrayTooltip(cfg, nil))
 
 	if cfg.PortChanged && cfg.OriginalPort > 0 {
 		nid.szInfoTitle = stringToUTF16Array64("Tally MCP Server (Port Switched)")
@@ -987,21 +1071,28 @@ func Run(ctx context.Context, cfg Config) error {
 		nid.dwInfoFlags = NIIF_INFO
 	}
 
+	trayMu.Lock()
 	currentNID = nid
+	trayMu.Unlock()
 	procShell_NotifyIconW.Call(NIM_ADD, uintptr(unsafe.Pointer(&nid)))
 
 	// Close tray window if context is canceled externally
 	targetHwnd := hwnd
+	loopDone := make(chan struct{})
+	defer close(loopDone)
 	go func() {
-		<-ctx.Done()
-		if targetHwnd != 0 {
-			procPostMessageW.Call(targetHwnd, WM_CLOSE, 0, 0)
+		select {
+		case <-ctx.Done():
+			if targetHwnd != 0 {
+				procPostMessageW.Call(targetHwnd, WM_CLOSE, 0, 0)
+			}
+		case <-loopDone:
 		}
 	}()
 
 	// Windows Message Loop
 	var m msg
-	for {
+	for ctx.Err() == nil {
 		ret, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
 		if int32(ret) <= 0 {
 			break
@@ -1011,6 +1102,7 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 
 	procShell_NotifyIconW.Call(NIM_DELETE, uintptr(unsafe.Pointer(&nid)))
+	procDestroyWindow.Call(hwnd)
 
 	if cfg.OnQuit != nil {
 		cfg.OnQuit()

@@ -437,31 +437,54 @@ const syncVouchersTemplate = `<ENVELOPE>
       <STATICVARIABLES>
         <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
         {{if .Company}}<SVCURRENTCOMPANY>{{.Company}}</SVCURRENTCOMPANY>{{end}}
-        {{if .FromDate}}<SVFROMDATE>{{.FromDate}}</SVFROMDATE>{{end}}
-        {{if .ToDate}}<SVTODATE>{{.ToDate}}</SVTODATE>{{end}}
+        {{if .FromDate}}<SVFROMDATE TYPE="Date">{{.FromDate}}</SVFROMDATE>{{end}}
+        {{if .ToDate}}<SVTODATE TYPE="Date">{{.ToDate}}</SVTODATE>{{end}}
       </STATICVARIABLES>
       <TDL>
         <TDLMESSAGE>
           <COLLECTION NAME="SyncVoucherColl" ISMODIFY="No" ISFIXED="No">
             <TYPE>Voucher</TYPE>
-            {{if gt .SinceAlterID 0}}<FILTER>SyncAlterFilter</FILTER>{{end}}
+            {{if .VoucherFilterFormula}}<FILTER>SyncVoucherFilter</FILTER>{{end}}
             <FETCH>GUID, AlterID, MasterId, Date, EffectiveDate, VoucherTypeName, VoucherNumber, Reference, PartyLedgerName, Amount, Narration, IsCancelled, IsDeleted, AllLedgerEntries.LedgerName, AllLedgerEntries.Amount, AllLedgerEntries.IsDeemedPositive, AllLedgerEntries.BankAllocations.PaymentFavouring, AllLedgerEntries.BankAllocations.TransactionType, AllLedgerEntries.BankAllocations.InstrumentNumber, AllLedgerEntries.BankAllocations.InstrumentDate, AllLedgerEntries.BankAllocations.BankersDate, AllLedgerEntries.BankAllocations.Amount, AllInventoryEntries.StockItemName, AllInventoryEntries.Rate, AllInventoryEntries.BilledQty, AllInventoryEntries.ActualQty, AllInventoryEntries.Amount, AllInventoryEntries.Discount, AllInventoryEntries.BatchAllocations.GodownName, AllInventoryEntries.BatchAllocations.BatchName, AllInventoryEntries.BatchAllocations.Amount, AllInventoryEntries.BatchAllocations.ActualQty, AllInventoryEntries.BatchAllocations.BilledQty, AllInventoryEntries.AccountingAllocations.LedgerName, AllInventoryEntries.AccountingAllocations.Amount, AllInventoryEntries.AccountingAllocations.IsDeemedPositive</FETCH>
           </COLLECTION>
-          {{if gt .SinceAlterID 0}}<SYSTEM TYPE="Formulae" NAME="SyncAlterFilter">$$Number:$AlterID &gt; {{.SinceAlterID}}</SYSTEM>{{end}}
+          {{if .VoucherFilterFormula}}<SYSTEM TYPE="Formulae" NAME="SyncVoucherFilter">{{.VoucherFilterFormula}}</SYSTEM>{{end}}
         </TDLMESSAGE>
       </TDL>
     </DESC>
   </BODY>
 </ENVELOPE>`
 
+func buildSyncVoucherFilterFormula(sinceAlterID int64, fromDate, toDate string) string {
+	cleanFrom := SanitizeTDLString(CleanDate(fromDate))
+	cleanTo := SanitizeTDLString(CleanDate(toDate))
+
+	var clauses []string
+	if sinceAlterID > 0 {
+		clauses = append(clauses, fmt.Sprintf("$$Number:$AlterID > %d", sinceAlterID))
+	}
+	if cleanFrom != "" {
+		clauses = append(clauses, fmt.Sprintf(`$Date >= $$Date:"%s"`, cleanFrom))
+	}
+	if cleanTo != "" {
+		clauses = append(clauses, fmt.Sprintf(`$Date <= $$Date:"%s"`, cleanTo))
+	}
+	if len(clauses) == 0 {
+		return ""
+	}
+	return XMLEscapeText(strings.Join(clauses, " AND "))
+}
+
 // BuildSyncDeltaXML constructs a safe, read-only TDL XML query for incremental ERP sync.
 func BuildSyncDeltaXML(opts SyncDeltaOptions) (string, error) {
 	ent := strings.ToLower(strings.TrimSpace(opts.EntityType))
+	cleanFrom := CleanDate(opts.FromDate)
+	cleanTo := CleanDate(opts.ToDate)
 	data := map[string]any{
-		"Company":      XMLEscapeText(strings.TrimSpace(opts.Company)),
-		"SinceAlterID": opts.SinceAlterID,
-		"FromDate":     CleanDate(opts.FromDate),
-		"ToDate":       CleanDate(opts.ToDate),
+		"Company":              XMLEscapeText(strings.TrimSpace(opts.Company)),
+		"SinceAlterID":         opts.SinceAlterID,
+		"FromDate":             cleanFrom,
+		"ToDate":               cleanTo,
+		"VoucherFilterFormula": buildSyncVoucherFilterFormula(opts.SinceAlterID, cleanFrom, cleanTo),
 	}
 	switch ent {
 	case "companies":
@@ -582,7 +605,7 @@ func (c *Client) FetchSyncDelta(ctx context.Context, opts SyncDeltaOptions) (*Sy
 		return nil, err
 	}
 
-	snap, parseErr := parseSyncDeltaSnapshot(ent, company, opts.SinceAlterID, raw)
+	snap, parseErr := parseSyncDeltaSnapshot(ent, company, opts.SinceAlterID, cleanFrom, cleanTo, raw)
 	if parseErr != nil {
 		xmlErr := &TallyError{
 			Code:            ErrCodeXMLError,
@@ -655,7 +678,7 @@ func (c *Client) logSyncDeltaMetrics(opts SyncDeltaOptions, cleanFrom, cleanTo s
 	)
 }
 
-func parseSyncDeltaSnapshot(ent, company string, sinceAlterID int64, raw []byte) (*syncDeltaSnapshot, error) {
+func parseSyncDeltaSnapshot(ent, company string, sinceAlterID int64, fromDate, toDate string, raw []byte) (*syncDeltaSnapshot, error) {
 	snap := &syncDeltaSnapshot{
 		companyName: company,
 		entityType:  ent,
@@ -922,10 +945,13 @@ func parseSyncDeltaSnapshot(ent, company string, sinceAlterID int64, raw []byte)
 		if len(items) == 0 {
 			items = env.Body.Data.Collection.Vouchers
 		}
+		cleanFrom := CleanDate(fromDate)
+		cleanTo := CleanDate(toDate)
 		filtered := make([]VoucherItem, 0, len(items))
 		for _, v := range items {
 			v.GUID = strings.TrimSpace(v.GUID)
 			v.MasterID = strings.TrimSpace(v.MasterID)
+			v.Date = strings.TrimSpace(v.Date)
 			v.VoucherTypeName = strings.TrimSpace(v.VoucherTypeName)
 			v.VoucherNumber = strings.TrimSpace(v.VoucherNumber)
 			v.PartyLedgerName = strings.TrimSpace(v.PartyLedgerName)
@@ -933,6 +959,15 @@ func parseSyncDeltaSnapshot(ent, company string, sinceAlterID int64, raw []byte)
 			v.IsDeleted = strings.EqualFold(strings.TrimSpace(v.IsDeletedRaw), "yes")
 			if sinceAlterID > 0 && v.AlterID > 0 && v.AlterID <= sinceAlterID {
 				continue
+			}
+			if cleanFrom != "" || cleanTo != "" {
+				cleanVDate := CleanDate(v.Date)
+				if cleanFrom != "" && cleanVDate != "" && cleanVDate < cleanFrom {
+					continue
+				}
+				if cleanTo != "" && cleanVDate != "" && cleanVDate > cleanTo {
+					continue
+				}
 			}
 			filtered = append(filtered, v)
 		}

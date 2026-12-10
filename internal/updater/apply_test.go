@@ -575,3 +575,57 @@ func TestCleanupOldBinary_FallbackDirectRemoveWhenTrashFails(t *testing.T) {
 		t.Errorf("expected %s to be removed via fallback", staleTmp)
 	}
 }
+
+func TestStagedBinaryTempPatternAndStaleCleanupRegex(t *testing.T) {
+	if got := stagedBinaryTempPattern("extracted", "windows"); got != "extracted-*.exe" {
+		t.Errorf("expected extracted-*.exe on windows, got %q", got)
+	}
+	if got := stagedBinaryTempPattern("update", "windows"); got != "update-*.exe" {
+		t.Errorf("expected update-*.exe on windows, got %q", got)
+	}
+	if got := stagedBinaryTempPattern("extracted", "linux"); got != "extracted-*.tmp" {
+		t.Errorf("expected extracted-*.tmp on linux, got %q", got)
+	}
+
+	for _, match := range []string{"update-12345.tmp", "update-12345.exe", "extracted-98765.tmp", "extracted-98765.exe"} {
+		if !staleUpdateTempRegex.MatchString(match) {
+			t.Errorf("expected staleUpdateTempRegex to match %q", match)
+		}
+	}
+	for _, skip := range []string{"tally-mcp.exe", "update-notes.exe", "extracted-dir"} {
+		if staleUpdateTempRegex.MatchString(skip) {
+			t.Errorf("expected staleUpdateTempRegex NOT to match %q", skip)
+		}
+	}
+}
+
+func TestCanBypassSmokeTestFailure(t *testing.T) {
+	timeoutErr := fmt.Errorf("smoke test timed out after 15s: %w", context.DeadlineExceeded)
+	avLockErr := errors.New("fork/exec extracted-1.exe: The process cannot access the file because it is being used by another process.")
+	crashErr := errors.New("exit status 2 (output: panic)")
+
+	cases := []struct {
+		name             string
+		goos             string
+		checksumVerified bool
+		parentCtxErr     error
+		smokeErr         error
+		want             bool
+	}{
+		{"windows_checksum_timeout", "windows", true, nil, timeoutErr, true},
+		{"windows_checksum_av_lock", "windows", true, nil, avLockErr, true},
+		{"windows_no_checksum_timeout", "windows", false, nil, timeoutErr, false},
+		{"windows_checksum_crash", "windows", true, nil, crashErr, false},
+		{"windows_parent_canceled", "windows", true, context.Canceled, timeoutErr, false},
+		{"linux_checksum_timeout", "linux", true, nil, timeoutErr, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := canBypassSmokeTestFailure(tc.goos, tc.checksumVerified, tc.parentCtxErr, tc.smokeErr); got != tc.want {
+				t.Errorf("canBypassSmokeTestFailure(%q, %v, %v, %v) = %v, want %v",
+					tc.goos, tc.checksumVerified, tc.parentCtxErr, tc.smokeErr, got, tc.want)
+			}
+		})
+	}
+}

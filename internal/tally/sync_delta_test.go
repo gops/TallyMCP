@@ -137,10 +137,10 @@ func TestBuildSyncDeltaXML_VouchersPushdownAndLeanProjection(t *testing.T) {
 	// Verify date range and company pushdown into STATICVARIABLES.
 	mustContain := []string{
 		"<SVCURRENTCOMPANY>Acme &amp; Co</SVCURRENTCOMPANY>",
-		"<SVFROMDATE>20260401</SVFROMDATE>",
-		"<SVTODATE>20260414</SVTODATE>",
-		"<FILTER>SyncAlterFilter</FILTER>",
-		`<SYSTEM TYPE="Formulae" NAME="SyncAlterFilter">$$Number:$AlterID &gt; 4200</SYSTEM>`,
+		`<SVFROMDATE TYPE="Date">20260401</SVFROMDATE>`,
+		`<SVTODATE TYPE="Date">20260414</SVTODATE>`,
+		"<FILTER>SyncVoucherFilter</FILTER>",
+		`<SYSTEM TYPE="Formulae" NAME="SyncVoucherFilter">$$Number:$AlterID &gt; 4200 AND $Date &gt;= $$Date:"20260401" AND $Date &lt;= $$Date:"20260414"</SYSTEM>`,
 		"AllLedgerEntries.LedgerName",
 		"AllLedgerEntries.Amount",
 		"AllLedgerEntries.BankAllocations.InstrumentNumber",
@@ -161,7 +161,7 @@ func TestBuildSyncDeltaXML_VouchersPushdownAndLeanProjection(t *testing.T) {
 		}
 	}
 
-	// Verify SinceAlterID == 0 omits <FILTER> and <SYSTEM>.
+	// Verify SinceAlterID == 0 with dates still emits typed dates and collection-level date filter.
 	xmlFull, err := BuildSyncDeltaXML(SyncDeltaOptions{
 		Company:    "Acme & Co",
 		EntityType: "vouchers",
@@ -171,8 +171,183 @@ func TestBuildSyncDeltaXML_VouchersPushdownAndLeanProjection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildSyncDeltaXML(vouchers full) failed: %v", err)
 	}
-	if strings.Contains(xmlFull, "<FILTER>") || strings.Contains(xmlFull, "SyncAlterFilter") {
-		t.Errorf("expected SinceAlterID=0 to omit SyncAlterFilter, got:\n%s", xmlFull)
+	if _, err := ValidateAndSanitizeTallyXML(xmlFull); err != nil {
+		t.Fatalf("generated full voucher sync XML failed pre-flight validation: %v\nXML:\n%s", err, xmlFull)
+	}
+	if !strings.Contains(xmlFull, `<FILTER>SyncVoucherFilter</FILTER>`) ||
+		!strings.Contains(xmlFull, `<SYSTEM TYPE="Formulae" NAME="SyncVoucherFilter">$Date &gt;= $$Date:"20260401" AND $Date &lt;= $$Date:"20260414"</SYSTEM>`) {
+		t.Errorf("expected SinceAlterID=0 with dates to emit date-only SyncVoucherFilter, got:\n%s", xmlFull)
+	}
+	if strings.Contains(xmlFull, "$AlterID") {
+		t.Errorf("expected SinceAlterID=0 to omit $AlterID clause, got:\n%s", xmlFull)
+	}
+}
+
+func TestBuildSyncDeltaXML_VoucherFilterCombinations(t *testing.T) {
+	tests := []struct {
+		name           string
+		opts           SyncDeltaOptions
+		mustContain    []string
+		mustNotContain []string
+	}{
+		{
+			name: "FromDate and ToDate only (single-day initial sync)",
+			opts: SyncDeltaOptions{
+				Company:    "Acme Corp",
+				EntityType: "vouchers",
+				FromDate:   "2025-04-01",
+				ToDate:     "2025-04-01",
+			},
+			mustContain: []string{
+				`<SVFROMDATE TYPE="Date">20250401</SVFROMDATE>`,
+				`<SVTODATE TYPE="Date">20250401</SVTODATE>`,
+				`<FILTER>SyncVoucherFilter</FILTER>`,
+				`<SYSTEM TYPE="Formulae" NAME="SyncVoucherFilter">$Date &gt;= $$Date:"20250401" AND $Date &lt;= $$Date:"20250401"</SYSTEM>`,
+			},
+			mustNotContain: []string{"$AlterID"},
+		},
+		{
+			name: "FromDate only",
+			opts: SyncDeltaOptions{
+				Company:    "Acme Corp",
+				EntityType: "vouchers",
+				FromDate:   "2025-04-01",
+			},
+			mustContain: []string{
+				`<SVFROMDATE TYPE="Date">20250401</SVFROMDATE>`,
+				`<FILTER>SyncVoucherFilter</FILTER>`,
+				`<SYSTEM TYPE="Formulae" NAME="SyncVoucherFilter">$Date &gt;= $$Date:"20250401"</SYSTEM>`,
+			},
+			mustNotContain: []string{"SVTODATE", "$AlterID"},
+		},
+		{
+			name: "ToDate only",
+			opts: SyncDeltaOptions{
+				Company:    "Acme Corp",
+				EntityType: "vouchers",
+				ToDate:     "2025-04-30",
+			},
+			mustContain: []string{
+				`<SVTODATE TYPE="Date">20250430</SVTODATE>`,
+				`<FILTER>SyncVoucherFilter</FILTER>`,
+				`<SYSTEM TYPE="Formulae" NAME="SyncVoucherFilter">$Date &lt;= $$Date:"20250430"</SYSTEM>`,
+			},
+			mustNotContain: []string{"SVFROMDATE", "$AlterID"},
+		},
+		{
+			name: "SinceAlterID only",
+			opts: SyncDeltaOptions{
+				Company:      "Acme Corp",
+				EntityType:   "vouchers",
+				SinceAlterID: 4200,
+			},
+			mustContain: []string{
+				`<FILTER>SyncVoucherFilter</FILTER>`,
+				`<SYSTEM TYPE="Formulae" NAME="SyncVoucherFilter">$$Number:$AlterID &gt; 4200</SYSTEM>`,
+			},
+			mustNotContain: []string{"SVFROMDATE", "SVTODATE", "$$Date"},
+		},
+		{
+			name: "SinceAlterID plus FromDate and ToDate",
+			opts: SyncDeltaOptions{
+				Company:      "Acme Corp",
+				EntityType:   "vouchers",
+				SinceAlterID: 4200,
+				FromDate:     "2025-04-01",
+				ToDate:       "2025-04-14",
+			},
+			mustContain: []string{
+				`<SVFROMDATE TYPE="Date">20250401</SVFROMDATE>`,
+				`<SVTODATE TYPE="Date">20250414</SVTODATE>`,
+				`<FILTER>SyncVoucherFilter</FILTER>`,
+				`<SYSTEM TYPE="Formulae" NAME="SyncVoucherFilter">$$Number:$AlterID &gt; 4200 AND $Date &gt;= $$Date:"20250401" AND $Date &lt;= $$Date:"20250414"</SYSTEM>`,
+			},
+		},
+		{
+			name: "Neither SinceAlterID nor dates",
+			opts: SyncDeltaOptions{
+				Company:    "Acme Corp",
+				EntityType: "vouchers",
+			},
+			mustNotContain: []string{"<FILTER>", "<SYSTEM", "SVFROMDATE", "SVTODATE"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			xmlStr, err := BuildSyncDeltaXML(tc.opts)
+			if err != nil {
+				t.Fatalf("BuildSyncDeltaXML failed: %v", err)
+			}
+			if _, err := ValidateAndSanitizeTallyXML(xmlStr); err != nil {
+				t.Fatalf("ValidateAndSanitizeTallyXML failed: %v\nXML:\n%s", err, xmlStr)
+			}
+			for _, want := range tc.mustContain {
+				if !strings.Contains(xmlStr, want) {
+					t.Errorf("expected XML to contain %q, got:\n%s", want, xmlStr)
+				}
+			}
+			for _, forbid := range tc.mustNotContain {
+				if strings.Contains(xmlStr, forbid) {
+					t.Errorf("expected XML NOT to contain %q, got:\n%s", forbid, xmlStr)
+				}
+			}
+		})
+	}
+}
+
+func TestFetchSyncDelta_VoucherGoSideDateFiltering(t *testing.T) {
+	client := NewClient(config.TallyConfig{
+		URL:             "http://localhost:9000",
+		DefaultCompany:  "Acme India Pvt Ltd",
+		DisableThrottle: true,
+		DisableCache:    true,
+	})
+	client.SetLogger(func(string, ...any) {})
+
+	client.SetTransport(stubRoundTripper(func(r *http.Request) (*http.Response, error) {
+		bodyBytes, _ := io.ReadAll(r.Body)
+		reqBody := string(bodyBytes)
+		var respXML string
+		switch {
+		case strings.Contains(reqBody, "SyncCompanyColl"):
+			respXML = `<ENVELOPE><BODY><DATA><COLLECTION><COMPANY NAME="Acme India Pvt Ltd"><GUID>comp-guid-1</GUID></COMPANY></COLLECTION></DATA></BODY></ENVELOPE>`
+		case strings.Contains(reqBody, "SyncVoucherColl"):
+			// Simulate Tally returning out-of-range vouchers alongside in-range vouchers.
+			respXML = `<ENVELOPE><BODY><DATA><COLLECTION>
+				<VOUCHER><GUID>v-before</GUID><ALTERID>10</ALTERID><MASTERID>1</MASTERID><DATE>20250331</DATE><VOUCHERNUMBER>INV-0</VOUCHERNUMBER></VOUCHER>
+				<VOUCHER><GUID>v-start</GUID><ALTERID>20</ALTERID><MASTERID>2</MASTERID><DATE>20250401</DATE><VOUCHERNUMBER>INV-1</VOUCHERNUMBER></VOUCHER>
+				<VOUCHER><GUID>v-mid</GUID><ALTERID>30</ALTERID><MASTERID>3</MASTERID><DATE>20250402</DATE><VOUCHERNUMBER>INV-2</VOUCHERNUMBER></VOUCHER>
+				<VOUCHER><GUID>v-end</GUID><ALTERID>40</ALTERID><MASTERID>4</MASTERID><DATE>20250403</DATE><VOUCHERNUMBER>INV-3</VOUCHERNUMBER></VOUCHER>
+				<VOUCHER><GUID>v-after</GUID><ALTERID>50</ALTERID><MASTERID>5</MASTERID><DATE>20250404</DATE><VOUCHERNUMBER>INV-4</VOUCHERNUMBER></VOUCHER>
+			</COLLECTION></DATA></BODY></ENVELOPE>`
+		default:
+			respXML = `<ENVELOPE><BODY><DATA><COLLECTION></COLLECTION></DATA></BODY></ENVELOPE>`
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(respXML)),
+			Header:     make(http.Header),
+		}, nil
+	}))
+
+	res, err := client.FetchSyncDelta(context.Background(), SyncDeltaOptions{
+		Company:    "Acme India Pvt Ltd",
+		EntityType: "vouchers",
+		FromDate:   "2025-04-01",
+		ToDate:     "2025-04-03",
+		Limit:      2,
+		Offset:     0,
+	})
+	if err != nil {
+		t.Fatalf("FetchSyncDelta failed: %v", err)
+	}
+	if res.TotalMatched != 3 || res.Returned != 2 || !res.HasMore || res.NextOffset == nil || *res.NextOffset != 2 || res.MaxAlterID != 30 {
+		t.Fatalf("unexpected filtered voucher metadata: %+v", res)
+	}
+	vouchers := res.Items.([]VoucherItem)
+	if len(vouchers) != 2 || vouchers[0].GUID != "v-start" || vouchers[1].GUID != "v-mid" {
+		t.Fatalf("unexpected page 1 vouchers: %+v", vouchers)
 	}
 }
 
