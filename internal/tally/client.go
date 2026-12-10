@@ -1565,6 +1565,172 @@ func extractGSTFromRegDetails(details []LedgerGSTRegDetail, alt []LedgerGSTRegDe
 	return gstin, regType, state
 }
 
+func cleanBankValue(s string) string {
+	v := strings.TrimSpace(s)
+	if v == "" || strings.EqualFold(v, "Not Applicable") {
+		return ""
+	}
+	return v
+}
+
+func firstCleanBankValue(vals ...string) string {
+	for _, v := range vals {
+		if c := cleanBankValue(v); c != "" {
+			return c
+		}
+	}
+	return ""
+}
+
+type ledgerBankSources struct {
+	BankAccountNumber    string
+	IFSCCode             string
+	SwiftCode            string
+	BankName             string
+	BankBranchName       string
+	BankAccountHolder    string
+	BankDetailsElems     []LedgerBankDetail
+	AccountNumberRaw     string
+	BankAccountNumberRaw string
+	IFSCodeRaw           string
+	IFSCCodeRaw          string
+	SwiftCodeRaw         string
+	BankingConfigBankRaw string
+	BankNameRaw          string
+	BankBranchNameRaw    string
+	BranchNameRaw        string
+	BankAccHolderNameRaw string
+	AccountHolderNameRaw string
+	BankDetailsList      []LedgerBankDetail
+	BankAllocationsList  []LedgerBankDetail
+	BankAllocationsAlt   []LedgerBankDetail
+	BankingConfigList    []LedgerBankDetail
+	BankingConfigAlt     []LedgerBankDetail
+	PaymentDetailsList   []LedgerBankDetail
+}
+
+func resolveLedgerBankMetadata(src ledgerBankSources) (acctNo, ifsc, swift, bankName, branchName, holder string) {
+	var scalarBankDetail string
+	for _, el := range src.BankDetailsElems {
+		if c := cleanBankValue(el.CharData); c != "" {
+			scalarBankDetail = c
+			break
+		}
+	}
+
+	acctNo = firstCleanBankValue(src.BankAccountNumber, src.AccountNumberRaw, src.BankAccountNumberRaw, scalarBankDetail)
+	ifsc = firstCleanBankValue(src.IFSCCode, src.IFSCodeRaw, src.IFSCCodeRaw)
+	swift = firstCleanBankValue(src.SwiftCode, src.SwiftCodeRaw)
+	bankName = firstCleanBankValue(src.BankName, src.BankNameRaw, src.BankingConfigBankRaw)
+	branchName = firstCleanBankValue(src.BankBranchName, src.BankBranchNameRaw, src.BranchNameRaw)
+	holder = firstCleanBankValue(src.BankAccountHolder, src.BankAccHolderNameRaw, src.AccountHolderNameRaw)
+
+	var combined []LedgerBankDetail
+	combined = append(combined, src.BankDetailsElems...)
+	combined = append(combined, src.BankDetailsList...)
+	combined = append(combined, src.BankingConfigList...)
+	combined = append(combined, src.BankingConfigAlt...)
+	combined = append(combined, src.BankAllocationsList...)
+	combined = append(combined, src.BankAllocationsAlt...)
+	combined = append(combined, src.PaymentDetailsList...)
+
+	fillFromEntry := func(e LedgerBankDetail) {
+		if acctNo == "" {
+			acctNo = firstCleanBankValue(e.AccountNumber, e.BankAccountNumber, e.BankDetails)
+		}
+		if ifsc == "" {
+			ifsc = firstCleanBankValue(e.IFSCode, e.IFSCCode)
+		}
+		if swift == "" {
+			swift = cleanBankValue(e.SwiftCode)
+		}
+		if bankName == "" {
+			bankName = firstCleanBankValue(e.BankName, e.BankingConfigBank)
+		}
+		if branchName == "" {
+			branchName = firstCleanBankValue(e.BankBranchName, e.BranchName, e.Branch)
+		}
+		if holder == "" {
+			holder = firstCleanBankValue(e.BankAccHolderName, e.AccountHolderName, e.PaymentFavouring)
+		}
+	}
+
+	// Pass 1: prefer entries explicitly marked SETASDEFAULT=Yes
+	for _, e := range combined {
+		if strings.EqualFold(strings.TrimSpace(e.SetAsDefault), "yes") {
+			fillFromEntry(e)
+		}
+	}
+	// Pass 2: fallback to remaining entries
+	for _, e := range combined {
+		if !strings.EqualFold(strings.TrimSpace(e.SetAsDefault), "yes") {
+			fillFromEntry(e)
+		}
+	}
+
+	ifsc = strings.ToUpper(ifsc)
+	swift = strings.ToUpper(swift)
+	return acctNo, ifsc, swift, bankName, branchName, holder
+}
+
+func normalizeLedgerItemBankMetadata(l *LedgerItem) {
+	l.BankAccountNumber, l.IFSCCode, l.SwiftCode, l.BankName, l.BankBranchName, l.BankAccountHolder = resolveLedgerBankMetadata(ledgerBankSources{
+		BankAccountNumber:    l.BankAccountNumber,
+		IFSCCode:             l.IFSCCode,
+		SwiftCode:            l.SwiftCode,
+		BankName:             l.BankName,
+		BankBranchName:       l.BankBranchName,
+		BankAccountHolder:    l.BankAccountHolder,
+		BankDetailsElems:     l.BankDetailsElems,
+		AccountNumberRaw:     l.AccountNumberRaw,
+		BankAccountNumberRaw: l.BankAccountNumberRaw,
+		IFSCodeRaw:           l.IFSCodeRaw,
+		IFSCCodeRaw:          l.IFSCCodeRaw,
+		SwiftCodeRaw:         l.SwiftCodeRaw,
+		BankingConfigBankRaw: l.BankingConfigBankRaw,
+		BankNameRaw:          l.BankNameRaw,
+		BankBranchNameRaw:    l.BankBranchNameRaw,
+		BranchNameRaw:        l.BranchNameRaw,
+		BankAccHolderNameRaw: l.BankAccHolderNameRaw,
+		AccountHolderNameRaw: l.AccountHolderNameRaw,
+		BankDetailsList:      l.BankDetailsList,
+		BankAllocationsList:  l.BankAllocationsList,
+		BankAllocationsAlt:   l.BankAllocationsAlt,
+		BankingConfigList:    l.BankingConfigList,
+		BankingConfigAlt:     l.BankingConfigAlt,
+		PaymentDetailsList:   l.PaymentDetailsList,
+	})
+}
+
+func normalizeLedgerDetailBankMetadata(l *LedgerDetail) {
+	l.BankAccountNumber, l.IFSCCode, l.SwiftCode, l.BankName, l.BankBranchName, l.BankAccountHolder = resolveLedgerBankMetadata(ledgerBankSources{
+		BankAccountNumber:    l.BankAccountNumber,
+		IFSCCode:             l.IFSCCode,
+		SwiftCode:            l.SwiftCode,
+		BankName:             l.BankName,
+		BankBranchName:       l.BankBranchName,
+		BankAccountHolder:    l.BankAccountHolder,
+		BankDetailsElems:     l.BankDetailsElems,
+		AccountNumberRaw:     l.AccountNumberRaw,
+		BankAccountNumberRaw: l.BankAccountNumberRaw,
+		IFSCodeRaw:           l.IFSCodeRaw,
+		IFSCCodeRaw:          l.IFSCCodeRaw,
+		SwiftCodeRaw:         l.SwiftCodeRaw,
+		BankingConfigBankRaw: l.BankingConfigBankRaw,
+		BankNameRaw:          l.BankNameRaw,
+		BankBranchNameRaw:    l.BankBranchNameRaw,
+		BranchNameRaw:        l.BranchNameRaw,
+		BankAccHolderNameRaw: l.BankAccHolderNameRaw,
+		AccountHolderNameRaw: l.AccountHolderNameRaw,
+		BankDetailsList:      l.BankDetailsList,
+		BankAllocationsList:  l.BankAllocationsList,
+		BankAllocationsAlt:   l.BankAllocationsAlt,
+		BankingConfigList:    l.BankingConfigList,
+		BankingConfigAlt:     l.BankingConfigAlt,
+		PaymentDetailsList:   l.PaymentDetailsList,
+	})
+}
+
 func normalizeLedgerItem(l *LedgerItem) {
 	if l.Parent == "" && l.ParentAttr != "" {
 		l.Parent = strings.TrimSpace(l.ParentAttr)
@@ -1592,6 +1758,7 @@ func normalizeLedgerItem(l *LedgerItem) {
 	l.GSTRegistrationType = strings.TrimSpace(l.GSTRegistrationType)
 	l.PAN = strings.ToUpper(strings.TrimSpace(l.PAN))
 	l.MaintainBillByBill = strings.EqualFold(strings.TrimSpace(l.IsBillWiseOnRaw), "Yes")
+	normalizeLedgerItemBankMetadata(l)
 }
 
 func normalizeLedgerDetail(l *LedgerDetail) {
@@ -1631,6 +1798,7 @@ func normalizeLedgerDetail(l *LedgerDetail) {
 	for i := range l.OpeningBillAllocations {
 		l.OpeningBillAllocations[i].Amount = round2(l.OpeningBillAllocations[i].Amount)
 	}
+	normalizeLedgerDetailBankMetadata(l)
 }
 
 // GetLedger retrieves detailed information for a single ledger.

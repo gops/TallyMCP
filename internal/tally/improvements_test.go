@@ -2,6 +2,7 @@ package tally_test
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"strings"
@@ -445,5 +446,105 @@ func TestFilterVouchers_EnforcesTypeAndDateBoundsAndSalesAnalytics(t *testing.T)
 	}
 	if prev.DuplicateWarning != "" {
 		t.Errorf("expected no duplicate_warning for Sales #1 on 20261110, got %q", prev.DuplicateWarning)
+	}
+}
+
+func TestGetLedgerDetailBankMetadataExtraction(t *testing.T) {
+	qXML, err := tally.BuildGetLedgerXML("Acme Corp", "HDFC Bank Current A/c")
+	if err != nil {
+		t.Fatalf("BuildGetLedgerXML failed: %v", err)
+	}
+	if _, err := tally.ValidateAndSanitizeTallyXML(qXML); err != nil {
+		t.Fatalf("BuildGetLedgerXML failed pre-flight validation: %v", err)
+	}
+	for _, want := range []string{"BankDetails", "AccountNumber", "IFSCode", "SwiftCode", "BankingConfigBank", "BankName", "BankBranchName", "BranchName", "BankAccHolderName"} {
+		if !strings.Contains(qXML, want) {
+			t.Errorf("expected %q in BuildGetLedgerXML FETCH list", want)
+		}
+	}
+
+	mockXML := `<ENVELOPE><BODY><DATA><COLLECTION>
+		<LEDGER NAME="HDFC Bank Current A/c">
+			<PARENT>Bank Accounts</PARENT>
+			<BANKDETAILS>50200012345678</BANKDETAILS>
+			<BANKACCHOLDERNAME>Acme Corp Pvt Ltd</BANKACCHOLDERNAME>
+			<IFSCODE>hdfc0001234</IFSCODE>
+			<SWIFTCODE>hdfcinbbxxx</SWIFTCODE>
+			<BANKINGCONFIGBANK>HDFC Bank</BANKINGCONFIGBANK>
+			<BANKBRANCHNAME>Connaught Place</BANKBRANCHNAME>
+		</LEDGER>
+		<LEDGER NAME="SBI Prime A/c">
+			<PARENT>Bank Accounts</PARENT>
+			<BANKINGCONFIG.LIST>
+				<ACCOUNTNUMBER>300011223344</ACCOUNTNUMBER>
+				<IFSCODE>sbin0000300</IFSCODE>
+				<SWIFTCODE>sbininbb104</SWIFTCODE>
+				<BANKNAME>State Bank of India</BANKNAME>
+				<BRANCHNAME>Mumbai Main</BRANCHNAME>
+				<BANKACCHOLDERNAME>Acme Corp Pvt Ltd</BANKACCHOLDERNAME>
+			</BANKINGCONFIG.LIST>
+		</LEDGER>
+		<LEDGER NAME="Cash">
+			<PARENT>Cash-in-Hand</PARENT>
+			<BANKINGCONFIGBANK>Not Applicable</BANKINGCONFIGBANK>
+		</LEDGER>
+	</COLLECTION></DATA></BODY></ENVELOPE>`
+
+	client := tally.NewClient(config.TallyConfig{URL: "http://mock-tally:9000", DisableThrottle: true})
+	client.SetTransport(roundTripFunc(func(req *http.Request) *http.Response {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(mockXML)),
+			Header:     make(http.Header),
+		}
+	}))
+	ctx := context.Background()
+
+	erp9, err := client.GetLedgerDetailForCompany(ctx, "Acme Corp", "HDFC Bank Current A/c")
+	if err != nil {
+		t.Fatalf("GetLedgerDetailForCompany(ERP9) failed: %v", err)
+	}
+	erp9JSON, err := tally.CompactJSON(erp9)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var erp9Map map[string]any
+	if err := json.Unmarshal([]byte(erp9JSON), &erp9Map); err != nil {
+		t.Fatal(err)
+	}
+	if erp9Map["bank_account_number"] != "50200012345678" ||
+		erp9Map["ifsc_code"] != "HDFC0001234" ||
+		erp9Map["swift_code"] != "HDFCINBBXXX" ||
+		erp9Map["bank_name"] != "HDFC Bank" ||
+		erp9Map["bank_branch_name"] != "Connaught Place" ||
+		erp9Map["bank_account_holder"] != "Acme Corp Pvt Ltd" {
+		t.Fatalf("unexpected ERP9 LedgerDetail bank JSON: %s", erp9JSON)
+	}
+
+	prime, err := client.GetLedgerDetailForCompany(ctx, "Acme Corp", "SBI Prime A/c")
+	if err != nil {
+		t.Fatalf("GetLedgerDetailForCompany(Prime) failed: %v", err)
+	}
+	if prime.BankAccountNumber != "300011223344" ||
+		prime.IFSCCode != "SBIN0000300" ||
+		prime.SwiftCode != "SBININBB104" ||
+		prime.BankName != "State Bank of India" ||
+		prime.BankBranchName != "Mumbai Main" ||
+		prime.BankAccountHolder != "Acme Corp Pvt Ltd" {
+		t.Fatalf("unexpected TallyPrime LedgerDetail bank fields: %+v", prime)
+	}
+
+	cash, err := client.GetLedgerDetailForCompany(ctx, "Acme Corp", "Cash")
+	if err != nil {
+		t.Fatalf("GetLedgerDetailForCompany(Cash) failed: %v", err)
+	}
+	cashJSON, err := tally.CompactJSON(cash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"bank_account_number", "ifsc_code", "swift_code", "bank_name", "bank_branch_name", "bank_account_holder"} {
+		if strings.Contains(cashJSON, key) {
+			t.Errorf("expected non-bank ledger JSON to omit %q, got: %s", key, cashJSON)
+		}
 	}
 }

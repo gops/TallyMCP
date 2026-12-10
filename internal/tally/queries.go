@@ -49,7 +49,7 @@ const listLedgersTemplate = `<ENVELOPE>
           <COLLECTION NAME="LedgerColl" ISMODIFY="No" ISFIXED="No">
             <TYPE>Ledger</TYPE>
             {{if .Group}}<CHILDOF>{{.Group}}</CHILDOF>{{end}}
-            <FETCH>Name, Parent, OpeningBalance, ClosingBalance, LedgerPhone, Email, LedgerContact, CountryName, LedgerStateName, PriorStateName, PartyGSTIN, GSTRegistrationType, IncomeTaxNumber, IsBillWiseOn, BillCreditPeriod, CreditLimit, LedGSTRegDetails.*</FETCH>
+            <FETCH>Name, Parent, OpeningBalance, ClosingBalance, LedgerPhone, Email, LedgerContact, CountryName, LedgerStateName, PriorStateName, PartyGSTIN, GSTRegistrationType, IncomeTaxNumber, IsBillWiseOn, BillCreditPeriod, CreditLimit, LedGSTRegDetails.*, BankDetails, AccountNumber, BankAccHolderName, IFSCode, SwiftCode, BankingConfigBank, BankName, BankBranchName, BranchName</FETCH>
           </COLLECTION>
         </TDLMESSAGE>
       </TDL>
@@ -102,7 +102,7 @@ const getLedgerTemplate = `<ENVELOPE>
           <COLLECTION NAME="SingleLedgerColl" ISMODIFY="No">
             <TYPE>Ledger</TYPE>
             <FILTER>LedgerFilter</FILTER>
-            <FETCH>Name, Parent, OpeningBalance, ClosingBalance, LedgerPhone, Email, LedgerContact, CountryName, LedgerStateName, PriorStateName, PartyGSTIN, GSTRegistrationType, IncomeTaxNumber, IsBillWiseOn, BillCreditPeriod, CreditLimit, Address, LedGSTRegDetails.*, BillAllocations.*</FETCH>
+            <FETCH>Name, Parent, OpeningBalance, ClosingBalance, LedgerPhone, Email, LedgerContact, CountryName, LedgerStateName, PriorStateName, PartyGSTIN, GSTRegistrationType, IncomeTaxNumber, IsBillWiseOn, BillCreditPeriod, CreditLimit, Address, LedGSTRegDetails.*, BillAllocations.*, BankDetails, AccountNumber, BankAccHolderName, IFSCode, SwiftCode, BankingConfigBank, BankName, BankBranchName, BranchName, BankDetails.*, BankingConfig.*, BankAllocations.*, PaymentDetails.*</FETCH>
           </COLLECTION>
           <SYSTEM TYPE="Formulae" NAME="LedgerFilter">$Name = "{{.LedgerName}}"</SYSTEM>
         </TDLMESSAGE>

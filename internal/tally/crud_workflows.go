@@ -467,6 +467,12 @@ func (c *Client) fetchLedgerDetailFull(ctx context.Context, company, ledgerInput
 				MaintainBillByBill:  l.MaintainBillByBill,
 				CreditPeriod:        l.CreditPeriod,
 				CreditLimit:         l.CreditLimit,
+				BankAccountNumber:   l.BankAccountNumber,
+				IFSCCode:            l.IFSCCode,
+				SwiftCode:           l.SwiftCode,
+				BankName:            l.BankName,
+				BankBranchName:      l.BankBranchName,
+				BankAccountHolder:   l.BankAccountHolder,
 			}, nil
 		}
 	}

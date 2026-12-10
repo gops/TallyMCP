@@ -2,6 +2,7 @@ package tally
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -970,5 +971,222 @@ func TestClientSeparateDialAndSyncTimeouts(t *testing.T) {
 	}
 	if res.TotalMatched != 1 {
 		t.Fatalf("expected 1 voucher, got %d", res.TotalMatched)
+	}
+}
+
+func TestFetchSyncDelta_BankLedgerMetadataAndVoucherBankAllocations(t *testing.T) {
+	xmlStr, err := BuildSyncDeltaXML(SyncDeltaOptions{
+		Company:      "Acme Corp",
+		EntityType:   "ledgers",
+		SinceAlterID: 10,
+	})
+	if err != nil {
+		t.Fatalf("BuildSyncDeltaXML(ledgers) failed: %v", err)
+	}
+	if _, err := ValidateAndSanitizeTallyXML(xmlStr); err != nil {
+		t.Fatalf("BuildSyncDeltaXML(ledgers) failed pre-flight validation: %v", err)
+	}
+	for _, want := range []string{
+		"BankDetails",
+		"AccountNumber",
+		"IFSCode",
+		"SwiftCode",
+		"BankingConfigBank",
+		"BankName",
+		"BankBranchName",
+		"BranchName",
+		"BankAccHolderName",
+		"BankDetails.AccountNumber",
+		"BankingConfig.IFSCode",
+	} {
+		if !strings.Contains(xmlStr, want) {
+			t.Errorf("expected %q in syncLedgersTemplate FETCH list", want)
+		}
+	}
+	for _, forbidden := range []string{"LedGSTRegDetails.*", "BillAllocations.*"} {
+		if strings.Contains(xmlStr, forbidden) {
+			t.Errorf("expected lean ledger projection without wildcard %q", forbidden)
+		}
+	}
+
+	client := NewClient(config.TallyConfig{
+		URL:             "http://localhost:9000",
+		DefaultCompany:  "Acme India Pvt Ltd",
+		DisableThrottle: true,
+		DisableCache:    true,
+	})
+	client.SetLogger(func(string, ...any) {})
+
+	client.SetTransport(stubRoundTripper(func(r *http.Request) (*http.Response, error) {
+		bodyBytes, _ := io.ReadAll(r.Body)
+		reqBody := string(bodyBytes)
+		var respXML string
+		switch {
+		case strings.Contains(reqBody, "SyncCompanyColl"):
+			respXML = `<ENVELOPE><BODY><DATA><COLLECTION>
+				<COMPANY NAME="Acme India Pvt Ltd"><GUID>comp-guid-1</GUID></COMPANY>
+			</COLLECTION></DATA></BODY></ENVELOPE>`
+		case strings.Contains(reqBody, "SyncLedgerColl"):
+			respXML = `<ENVELOPE><BODY><DATA><COLLECTION>
+				<LEDGER NAME="HDFC Bank Current A/c">
+					<GUID>bank-erp9-guid</GUID>
+					<ALTERID>101</ALTERID>
+					<PARENT>Bank Accounts</PARENT>
+					<BANKDETAILS>50200012345678</BANKDETAILS>
+					<BANKACCHOLDERNAME>Acme India Pvt Ltd</BANKACCHOLDERNAME>
+					<IFSCODE>hdfc0001234</IFSCODE>
+					<SWIFTCODE>hdfcinbbxxx</SWIFTCODE>
+					<BANKINGCONFIGBANK>HDFC Bank</BANKINGCONFIGBANK>
+					<BANKBRANCHNAME>Connaught Place</BANKBRANCHNAME>
+				</LEDGER>
+				<LEDGER NAME="ICICI Bank Prime A/c">
+					<GUID>bank-prime-guid</GUID>
+					<ALTERID>102</ALTERID>
+					<PARENT>Bank Accounts</PARENT>
+					<BANKDETAILS.LIST>
+						<ACCOUNTNUMBER>999900001111</ACCOUNTNUMBER>
+						<IFSCODE>ICIC0009999</IFSCODE>
+						<SETASDEFAULT>No</SETASDEFAULT>
+					</BANKDETAILS.LIST>
+					<BANKDETAILS.LIST>
+						<ACCOUNTNUMBER>000205012345</ACCOUNTNUMBER>
+						<IFSCODE>icic0000002</IFSCODE>
+						<SWIFTCODE>icicinbbcts</SWIFTCODE>
+						<BANKNAME>ICICI Bank</BANKNAME>
+						<BRANCHNAME>Nariman Point</BRANCHNAME>
+						<BANKACCHOLDERNAME>Acme India Pvt Ltd</BANKACCHOLDERNAME>
+						<SETASDEFAULT>Yes</SETASDEFAULT>
+					</BANKDETAILS.LIST>
+				</LEDGER>
+				<LEDGER NAME="Beta Sundry Debtor">
+					<GUID>party-guid-1</GUID>
+					<ALTERID>103</ALTERID>
+					<PARENT>Sundry Debtors</PARENT>
+					<BANKINGCONFIGBANK>&#4; Not Applicable</BANKINGCONFIGBANK>
+				</LEDGER>
+			</COLLECTION></DATA></BODY></ENVELOPE>`
+		case strings.Contains(reqBody, "SyncVoucherColl"):
+			respXML = `<ENVELOPE><BODY><DATA><COLLECTION>
+				<VOUCHER>
+					<GUID>vch-pay-1</GUID>
+					<ALTERID>201</ALTERID>
+					<MASTERID>501</MASTERID>
+					<DATE>20260410</DATE>
+					<VOUCHERTYPENAME>Payment</VOUCHERTYPENAME>
+					<VOUCHERNUMBER>PAY-01</VOUCHERNUMBER>
+					<ALLLEDGERENTRIES.LIST>
+						<LEDGERNAME>HDFC Bank Current A/c</LEDGERNAME>
+						<AMOUNT>15000.00</AMOUNT>
+						<BANKALLOCATIONS.LIST>
+							<PAYMENTFAVOURING>Vendor Co</PAYMENTFAVOURING>
+							<TRANSACTIONTYPE>Inter Bank Transfer</TRANSACTIONTYPE>
+							<INSTRUMENTNUMBER>UTR998877</INSTRUMENTNUMBER>
+							<INSTRUMENTDATE>20260410</INSTRUMENTDATE>
+							<BANKERSDATE>20260411</BANKERSDATE>
+							<AMOUNT>15000.00</AMOUNT>
+						</BANKALLOCATIONS.LIST>
+					</ALLLEDGERENTRIES.LIST>
+				</VOUCHER>
+			</COLLECTION></DATA></BODY></ENVELOPE>`
+		default:
+			respXML = `<ENVELOPE><BODY><DATA><COLLECTION></COLLECTION></DATA></BODY></ENVELOPE>`
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(respXML)),
+			Header:     make(http.Header),
+		}, nil
+	}))
+
+	// 1. Verify ledgers sync extracts bank metadata cleanly and omits it on non-bank ledgers.
+	lRes, err := client.FetchSyncDelta(context.Background(), SyncDeltaOptions{
+		Company:    "Acme India Pvt Ltd",
+		EntityType: "ledgers",
+	})
+	if err != nil {
+		t.Fatalf("FetchSyncDelta(ledgers) failed: %v", err)
+	}
+	ledgers := lRes.Items.([]LedgerItem)
+	if len(ledgers) != 3 {
+		t.Fatalf("expected 3 ledgers, got %d", len(ledgers))
+	}
+
+	rawJSON, err := json.Marshal(ledgers)
+	if err != nil {
+		t.Fatalf("json.Marshal(ledgers) failed: %v", err)
+	}
+	var decoded []map[string]any
+	if err := json.Unmarshal(rawJSON, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal(ledgers) failed: %v", err)
+	}
+
+	// ERP 9 bank ledger
+	erp9 := decoded[0]
+	wantERP9 := map[string]string{
+		"bank_account_number": "50200012345678",
+		"ifsc_code":           "HDFC0001234",
+		"swift_code":          "HDFCINBBXXX",
+		"bank_name":           "HDFC Bank",
+		"bank_branch_name":    "Connaught Place",
+		"bank_account_holder": "Acme India Pvt Ltd",
+	}
+	for k, want := range wantERP9 {
+		if got, _ := erp9[k].(string); got != want {
+			t.Errorf("ERP9 ledger %q = %q, want %q", k, got, want)
+		}
+	}
+
+	// TallyPrime bank ledger (SETASDEFAULT=Yes wins)
+	prime := decoded[1]
+	wantPrime := map[string]string{
+		"bank_account_number": "000205012345",
+		"ifsc_code":           "ICIC0000002",
+		"swift_code":          "ICICINBBCTS",
+		"bank_name":           "ICICI Bank",
+		"bank_branch_name":    "Nariman Point",
+		"bank_account_holder": "Acme India Pvt Ltd",
+	}
+	for k, want := range wantPrime {
+		if got, _ := prime[k].(string); got != want {
+			t.Errorf("TallyPrime ledger %q = %q, want %q", k, got, want)
+		}
+	}
+
+	// Non-bank ledger omits all 6 bank JSON keys and ignores "Not Applicable"
+	nonBank := decoded[2]
+	for k := range wantERP9 {
+		if _, exists := nonBank[k]; exists {
+			t.Errorf("non-bank ledger unexpectedly emitted %q = %v", k, nonBank[k])
+		}
+	}
+
+	// 2. Verify vouchers sync continues returning AllLedgerEntries.BankAllocations.
+	vRes, err := client.FetchSyncDelta(context.Background(), SyncDeltaOptions{
+		Company:    "Acme India Pvt Ltd",
+		EntityType: "vouchers",
+		FromDate:   "2026-04-01",
+		ToDate:     "2026-04-30",
+	})
+	if err != nil {
+		t.Fatalf("FetchSyncDelta(vouchers) failed: %v", err)
+	}
+	vJSON, err := json.Marshal(vRes.Items)
+	if err != nil {
+		t.Fatalf("json.Marshal(vouchers) failed: %v", err)
+	}
+	var vDecoded []map[string]any
+	if err := json.Unmarshal(vJSON, &vDecoded); err != nil {
+		t.Fatalf("json.Unmarshal(vouchers) failed: %v", err)
+	}
+	entries := vDecoded[0]["ledger_entries"].([]any)
+	bankAllocs := entries[0].(map[string]any)["bank_allocations"].([]any)
+	ba := bankAllocs[0].(map[string]any)
+	if ba["payment_favouring"] != "Vendor Co" ||
+		ba["transaction_type"] != "Inter Bank Transfer" ||
+		ba["instrument_number"] != "UTR998877" ||
+		ba["instrument_date"] != "20260410" ||
+		ba["bankers_date"] != "20260411" ||
+		ba["amount"] != float64(15000) {
+		t.Fatalf("unexpected voucher bank_allocations payload: %+v", ba)
 	}
 }

@@ -386,7 +386,7 @@ const syncLedgersTemplate = `<ENVELOPE>
           <COLLECTION NAME="SyncLedgerColl" ISMODIFY="No" ISFIXED="No">
             <TYPE>Ledger</TYPE>
             {{if gt .SinceAlterID 0}}<FILTER>SyncAlterFilter</FILTER>{{end}}
-            <FETCH>Name, Parent, GUID, AlterID, OpeningBalance, ClosingBalance, LedgerPhone, LedgerMobile, Email, LedgerContact, CountryName, LedgerStateName, PriorStateName, Pincode, PartyGSTIN, GSTRegistrationType, IncomeTaxNumber, IsBillWiseOn, BillCreditPeriod, CreditLimit, Address, LedGSTRegDetails.ApplicableFrom, LedGSTRegDetails.GSTRegistrationType, LedGSTRegDetails.GSTIN, LedGSTRegDetails.State, BillAllocations.Name, BillAllocations.BillType, BillAllocations.Amount</FETCH>
+            <FETCH>Name, Parent, GUID, AlterID, OpeningBalance, ClosingBalance, LedgerPhone, LedgerMobile, Email, LedgerContact, CountryName, LedgerStateName, PriorStateName, Pincode, PartyGSTIN, GSTRegistrationType, IncomeTaxNumber, IsBillWiseOn, BillCreditPeriod, CreditLimit, Address, LedGSTRegDetails.ApplicableFrom, LedGSTRegDetails.GSTRegistrationType, LedGSTRegDetails.GSTIN, LedGSTRegDetails.State, BillAllocations.Name, BillAllocations.BillType, BillAllocations.Amount, BankDetails, AccountNumber, BankAccHolderName, IFSCode, SwiftCode, BankingConfigBank, BankName, BankBranchName, BranchName, BankDetails.AccountNumber, BankDetails.IFSCode, BankDetails.SwiftCode, BankDetails.BankName, BankDetails.BankingConfigBank, BankDetails.BankBranchName, BankDetails.BranchName, BankDetails.Branch, BankDetails.BankAccHolderName, BankDetails.AccountHolderName, BankDetails.SetAsDefault, BankingConfig.AccountNumber, BankingConfig.IFSCode, BankingConfig.SwiftCode, BankingConfig.BankName, BankingConfig.BankingConfigBank, BankingConfig.BankBranchName, BankingConfig.BranchName, BankingConfig.BankAccHolderName, BankingConfig.SetAsDefault, BankAllocations.AccountNumber, BankAllocations.IFSCode, BankAllocations.SwiftCode, BankAllocations.BankName, BankAllocations.BankBranchName, BankAllocations.BranchName, BankAllocations.BankAccHolderName, BankAllocations.PaymentFavouring, PaymentDetails.AccountNumber, PaymentDetails.IFSCode, PaymentDetails.SwiftCode, PaymentDetails.BankName, PaymentDetails.BankBranchName, PaymentDetails.BranchName, PaymentDetails.BankAccHolderName, PaymentDetails.PaymentFavouring, PaymentDetails.SetAsDefault</FETCH>
           </COLLECTION>
           {{if gt .SinceAlterID 0}}<SYSTEM TYPE="Formulae" NAME="SyncAlterFilter">$$Number:$AlterID &gt; {{.SinceAlterID}}</SYSTEM>{{end}}
         </TDLMESSAGE>
@@ -1161,6 +1161,7 @@ func normalizeSyncLedger(l *LedgerItem) {
 			l.State = strings.TrimSpace(reg.State)
 		}
 	}
+	normalizeLedgerItemBankMetadata(l)
 }
 
 func paginateSyncSlice[T any](items []T, offset, limit int) ([]T, bool, *int) {

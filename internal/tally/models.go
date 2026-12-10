@@ -78,6 +78,28 @@ type LedgerGSTRegDetail struct {
 	State               string `xml:"STATE,omitempty" json:"state,omitempty"`
 }
 
+// LedgerBankDetail represents Tally ERP 9 / TallyPrime bank configuration entries on a ledger.
+// CharData captures Tally's scalar <BANKDETAILS>account_number</BANKDETAILS> tag while child
+// fields capture nested sub-collections (BANKDETAILS.LIST, BANKINGCONFIG.LIST, BANKALLOCATIONS.LIST, PAYMENTDETAILS.LIST).
+type LedgerBankDetail struct {
+	CharData          string `xml:",chardata" json:"-"`
+	BankDetails       string `xml:"BANKDETAILS,omitempty" json:"-"`
+	AccountNumber     string `xml:"ACCOUNTNUMBER,omitempty" json:"-"`
+	BankAccountNumber string `xml:"BANKACCOUNTNUMBER,omitempty" json:"-"`
+	IFSCode           string `xml:"IFSCODE,omitempty" json:"-"`
+	IFSCCode          string `xml:"IFSCCODE,omitempty" json:"-"`
+	SwiftCode         string `xml:"SWIFTCODE,omitempty" json:"-"`
+	BankingConfigBank string `xml:"BANKINGCONFIGBANK,omitempty" json:"-"`
+	BankName          string `xml:"BANKNAME,omitempty" json:"-"`
+	BankBranchName    string `xml:"BANKBRANCHNAME,omitempty" json:"-"`
+	BranchName        string `xml:"BRANCHNAME,omitempty" json:"-"`
+	Branch            string `xml:"BRANCH,omitempty" json:"-"`
+	BankAccHolderName string `xml:"BANKACCHOLDERNAME,omitempty" json:"-"`
+	AccountHolderName string `xml:"ACCOUNTHOLDERNAME,omitempty" json:"-"`
+	PaymentFavouring  string `xml:"PAYMENTFAVOURING,omitempty" json:"-"`
+	SetAsDefault      string `xml:"SETASDEFAULT,omitempty" json:"-"`
+}
+
 // LedgerItem represents an account ledger in Tally.
 type LedgerItem struct {
 	GUID                   string               `xml:"GUID,omitempty" json:"guid,omitempty"`
@@ -106,6 +128,30 @@ type LedgerItem struct {
 	OpeningBillAllocations []BillAllocation     `xml:"BILLALLOCATIONS.LIST" json:"opening_bill_allocations,omitempty"`
 	LedGSTRegDetails       []LedgerGSTRegDetail `xml:"LEDGSTREGDETAILS.LIST" json:"-"`
 	LedGSTRegDetailsAlt    []LedgerGSTRegDetail `xml:"LEDGSTREGDETAILS" json:"-"`
+	BankAccountNumber      string               `xml:"-" json:"bank_account_number,omitempty"`
+	IFSCCode               string               `xml:"-" json:"ifsc_code,omitempty"`
+	SwiftCode              string               `xml:"-" json:"swift_code,omitempty"`
+	BankName               string               `xml:"-" json:"bank_name,omitempty"`
+	BankBranchName         string               `xml:"-" json:"bank_branch_name,omitempty"`
+	BankAccountHolder      string               `xml:"-" json:"bank_account_holder,omitempty"`
+	BankDetailsElems       []LedgerBankDetail   `xml:"BANKDETAILS" json:"-"`
+	AccountNumberRaw       string               `xml:"ACCOUNTNUMBER,omitempty" json:"-"`
+	BankAccountNumberRaw   string               `xml:"BANKACCOUNTNUMBER,omitempty" json:"-"`
+	IFSCodeRaw             string               `xml:"IFSCODE,omitempty" json:"-"`
+	IFSCCodeRaw            string               `xml:"IFSCCODE,omitempty" json:"-"`
+	SwiftCodeRaw           string               `xml:"SWIFTCODE,omitempty" json:"-"`
+	BankingConfigBankRaw   string               `xml:"BANKINGCONFIGBANK,omitempty" json:"-"`
+	BankNameRaw            string               `xml:"BANKNAME,omitempty" json:"-"`
+	BankBranchNameRaw      string               `xml:"BANKBRANCHNAME,omitempty" json:"-"`
+	BranchNameRaw          string               `xml:"BRANCHNAME,omitempty" json:"-"`
+	BankAccHolderNameRaw   string               `xml:"BANKACCHOLDERNAME,omitempty" json:"-"`
+	AccountHolderNameRaw   string               `xml:"ACCOUNTHOLDERNAME,omitempty" json:"-"`
+	BankDetailsList        []LedgerBankDetail   `xml:"BANKDETAILS.LIST" json:"-"`
+	BankAllocationsList    []LedgerBankDetail   `xml:"BANKALLOCATIONS.LIST" json:"-"`
+	BankAllocationsAlt     []LedgerBankDetail   `xml:"BANKALLOCATIONS" json:"-"`
+	BankingConfigList      []LedgerBankDetail   `xml:"BANKINGCONFIG.LIST" json:"-"`
+	BankingConfigAlt       []LedgerBankDetail   `xml:"BANKINGCONFIG" json:"-"`
+	PaymentDetailsList     []LedgerBankDetail   `xml:"PAYMENTDETAILS.LIST" json:"-"`
 }
 
 // LedgerDetail represents a clean, flat single-ledger profile without raw Tally XML wrapper boilerplate.
@@ -132,6 +178,30 @@ type LedgerDetail struct {
 	OpeningBillAllocations []BillAllocation     `xml:"BILLALLOCATIONS.LIST" json:"opening_bill_allocations,omitempty"`
 	LedGSTRegDetails       []LedgerGSTRegDetail `xml:"LEDGSTREGDETAILS.LIST" json:"-"`
 	LedGSTRegDetailsAlt    []LedgerGSTRegDetail `xml:"LEDGSTREGDETAILS" json:"-"`
+	BankAccountNumber      string               `xml:"-" json:"bank_account_number,omitempty"`
+	IFSCCode               string               `xml:"-" json:"ifsc_code,omitempty"`
+	SwiftCode              string               `xml:"-" json:"swift_code,omitempty"`
+	BankName               string               `xml:"-" json:"bank_name,omitempty"`
+	BankBranchName         string               `xml:"-" json:"bank_branch_name,omitempty"`
+	BankAccountHolder      string               `xml:"-" json:"bank_account_holder,omitempty"`
+	BankDetailsElems       []LedgerBankDetail   `xml:"BANKDETAILS" json:"-"`
+	AccountNumberRaw       string               `xml:"ACCOUNTNUMBER,omitempty" json:"-"`
+	BankAccountNumberRaw   string               `xml:"BANKACCOUNTNUMBER,omitempty" json:"-"`
+	IFSCodeRaw             string               `xml:"IFSCODE,omitempty" json:"-"`
+	IFSCCodeRaw            string               `xml:"IFSCCODE,omitempty" json:"-"`
+	SwiftCodeRaw           string               `xml:"SWIFTCODE,omitempty" json:"-"`
+	BankingConfigBankRaw   string               `xml:"BANKINGCONFIGBANK,omitempty" json:"-"`
+	BankNameRaw            string               `xml:"BANKNAME,omitempty" json:"-"`
+	BankBranchNameRaw      string               `xml:"BANKBRANCHNAME,omitempty" json:"-"`
+	BranchNameRaw          string               `xml:"BRANCHNAME,omitempty" json:"-"`
+	BankAccHolderNameRaw   string               `xml:"BANKACCHOLDERNAME,omitempty" json:"-"`
+	AccountHolderNameRaw   string               `xml:"ACCOUNTHOLDERNAME,omitempty" json:"-"`
+	BankDetailsList        []LedgerBankDetail   `xml:"BANKDETAILS.LIST" json:"-"`
+	BankAllocationsList    []LedgerBankDetail   `xml:"BANKALLOCATIONS.LIST" json:"-"`
+	BankAllocationsAlt     []LedgerBankDetail   `xml:"BANKALLOCATIONS" json:"-"`
+	BankingConfigList      []LedgerBankDetail   `xml:"BANKINGCONFIG.LIST" json:"-"`
+	BankingConfigAlt       []LedgerBankDetail   `xml:"BANKINGCONFIG" json:"-"`
+	PaymentDetailsList     []LedgerBankDetail   `xml:"PAYMENTDETAILS.LIST" json:"-"`
 	ResolvedFrom           string               `xml:"-" json:"resolved_from,omitempty"`
 	ResolvedLedger         string               `xml:"-" json:"resolved_ledger,omitempty"`
 }
